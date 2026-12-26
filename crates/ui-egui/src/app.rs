@@ -265,6 +265,7 @@ impl PhotocraftApp {
             slow_frames: Default::default(),
             prefs_rt: Default::default(),
             updates_rt: Default::default(),
+            chatgpt: Default::default(),
             discard: None,
             close_request_active: None,
             save_all: None,

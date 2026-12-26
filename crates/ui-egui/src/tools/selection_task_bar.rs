@@ -135,7 +135,8 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, area: egui::Rect) -> boo
     app.ui.enter_task_bar_context(TaskBarContext::Selection { doc, bounds: [b.x0, b.y0, b.x1, b.y1] });
     let enabled = |id: &str| crate::menus::is_enabled(app, id);
     let modify: Vec<Entry<&'static str>> = MODIFY.iter().map(|(label, id)| Entry::new(*id, tl!(label).to_string()).enabled(enabled(id))).collect();
-    let [invert, mask, fill, deselect] = ["select.inverse", "layer.layerMask.revealSelection", "edit.fill", "select.deselect"].map(enabled);
+    let [invert, mask, fill, gen_fill, deselect] =
+        ["select.inverse", "layer.layerMask.revealSelection", "edit.fill", photocraft_engine::generative_cmds::GENERATIVE_FILL, "select.deselect"].map(enabled);
     let greyed = crate::fill_ui::greyed_contents(app);
     let fills: Vec<Entry<&'static str>> =
         FILLS.iter().map(|(label, contents)| Entry::new(*contents, tl!(label).to_string()).enabled(fill && !greyed.contains(contents))).collect();
@@ -143,6 +144,9 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, area: egui::Rect) -> boo
     let mut place = app.ui.panels.task_bar;
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &corners, Bind::bound(&mut place)).side(Side::Below, Align::Center).show(ui, area, |ui, cx| {
         let mut picked = None;
+        if Button::new(tl!("Generative Fill")).enabled(gen_fill).show(ui).clicked() {
+            picked = Some(photocraft_engine::generative_cmds::GENERATIVE_FILL);
+        }
         let menu = IconButton::new(IconId::new("brush")).label(tl!("Modify selection")).popup(PopupKind::Menu).show(ui);
         picked = Menu::new(tl!("Modify selection").to_string()).opened_by(&menu, Trigger::Click).pick(ui, &modify).picked.or(picked);
         for (icon, label, id, on) in [

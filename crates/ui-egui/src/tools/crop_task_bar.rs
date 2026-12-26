@@ -51,8 +51,12 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, area: egui::Rect) -> boo
     enter_context(app);
     // The body borrows `app`, so the place lives in a local while the bar is shown.
     let mut place = app.ui.panels.task_bar;
+    let expand_enabled = app.session.is_enabled(photocraft_engine::generative_cmds::GENERATIVE_EXPAND);
+    let mut open_expand = false;
     let output = TaskBar::new(label(tl!("Contextual Task Bar")), &corners, Bind::bound(&mut place)).show(ui, area, |ui, cx| {
-        // Generative Expand (#41) goes here, before the preset list.
+        if Button::new(label(tl!("Generative Expand"))).enabled(expand_enabled).show(ui).clicked() {
+            open_expand = true;
+        }
         crop_ui::bar::preset_list(app, ui);
         let armed = app.canvas_tools.crop.tool.straighten_armed();
         let straighten =
@@ -77,6 +81,12 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, area: egui::Rect) -> boo
     }
     let r = output.output.rect;
     app.ui.task_bar_shown = Some([r.min.x, r.min.y, r.max.x, r.max.y]);
+    if open_expand {
+        let ctx = ui.ctx().clone();
+        if let Err(err) = crate::menus::invoke(app, &ctx, photocraft_engine::generative_cmds::GENERATIVE_EXPAND, serde_json::json!({})) {
+            crate::notices::error(app, err);
+        }
+    }
     true
 }
 

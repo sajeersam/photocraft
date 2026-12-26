@@ -72,6 +72,8 @@ tempfile = "3"
 # Quick Export's assets folder is named after the user's Documents folder as the platform says it (a
 # Windows known folder moved off the profile, the XDG documents directory). Already in the lock file.
 dirs = "7"
+# Built-in ChatGPT / OpenAI Images API plug-in client (already in Cargo.lock via craft-update / craft-font-store).
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
 
 # Document fonts open without following a link or waiting on a FIFO (the rustix already in the tree).
 [target.'cfg(unix)'.dependencies]

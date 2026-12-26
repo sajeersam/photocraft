@@ -109,6 +109,7 @@ impl PhotocraftApp {
         transform_tool::end_if_left(self);
         prefs_ui::tick(self, ctx, web_time::Instant::now());
         updates_ui::tick(self);
+        crate::chatgpt_ui::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::text::installed_fonts::tick(self, ctx);
         monitor_status::poll_frame(self, ctx, frame);
@@ -336,6 +337,7 @@ impl PhotocraftApp {
         // hosted dialog, then the other OS windows' contents.
         jobs_ui::dialog(self, ui);
         updates_ui::show(self, &ctx);
+        crate::chatgpt_ui::show(self, &ctx);
         // The Keyboard Shortcuts dialog draws while its session is open.
         prefs_ui::show_shortcuts(self, ui);
         crate::dialogs::run(self, ui);

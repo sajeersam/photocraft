@@ -1,22 +1,71 @@
-//! A generative layer's own commands. The layer shows one
-//! of its variations: `layer.generative.selectVariation` shows another. Like a smart object it is
-//! its own kind of layer (#17243): a transform moves every variation (`transform_cmds`), painting
-//! its pixels is refused until Layer › Rasterize › Layer makes it a plain pixel layer
-//! ([`PAINT_REFUSAL`]), and a PSD keeps the prompt and the variations (`photocraft_io`).
+//! Generative layer commands and built-in ChatGPT / OpenAI generative tools:
+//!
+//! - `edit.generativeFill`: Generative Fill on the active selection via OpenAI `/v1/images/edits`.
+//! - `edit.generativeExpand`: Generative Expand (outpaint expanded canvas borders) via OpenAI `/v1/images/edits`.
+//! - `layer.generative.selectVariation`: Switch the shown variation of a generative layer.
+//! - `plugin.chatgpt.settings`: Inspect, save, test, or sign out of the ChatGPT / OpenAI plug-in.
+//!
+//! Like a smart object, a generative layer is its own kind of layer (#17243): a transform moves
+//! every variation (`transform_cmds`), painting its pixels is refused until Layer › Rasterize ›
+//! Layer makes it a plain pixel layer ([`PAINT_REFUSAL`]), and a PSD keeps the prompt and the
+//! variations (`photocraft_io`).
 
-use photocraft_doc::LayerId;
+use std::sync::Arc;
+
+use photocraft_color::{ColorMode, PixelFormat};
+use photocraft_doc::{DocId, Document, Generative, Layer, LayerId};
+use photocraft_geom::Rect;
+use photocraft_raster::Surface;
 use serde_json::{Value, json};
 
+use crate::chatgpt::{self, ChatGptConfig, EditRequest};
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
 
+/// Generative Fill (menu id already in `menu_catalog.rs`).
+pub const GENERATIVE_FILL: &str = "edit.generativeFill";
+
+/// Generative Expand (outpainting beyond the canvas bounds, e.g. from the Crop tool).
+pub const GENERATIVE_EXPAND: &str = "edit.generativeExpand";
+
 /// Shows another variation of a generative layer.
 pub const SELECT_VARIATION: &str = "layer.generative.selectVariation";
+
+/// Reads or updates the built-in ChatGPT / OpenAI plug-in credentials and model preferences.
+pub const CHATGPT_SETTINGS: &str = "plugin.chatgpt.settings";
 
 /// The refusal of a pixel edit (a brush stroke, a fill) on a generative layer: as on a smart
 /// object, its pixels are only painted once it is rasterized.
 pub const PAINT_REFUSAL: &str =
     "this generative layer must be rasterized before its pixels can be edited (Layer › Rasterize › Layer); its other variations will no longer be available";
+
+/// Maximum longest side sent to OpenAI Images API (results are resampled cleanly back to target size).
+const MAX_API_SIDE: u32 = 1536;
+
+/// Kind of prepared generative request.
+#[derive(Clone, Debug)]
+pub enum GenerativeJobKind {
+    Fill,
+    Expand { crop_params: Value },
+}
+
+/// Self-contained generative job prepared from the active document.
+///
+/// The expensive HTTP call ([`run_prepared_job`]) takes only this struct so desktop builds can run
+/// it on a background thread without blocking the UI, then land the result on the main thread with
+/// [`apply_generative_result`].
+#[derive(Clone, Debug)]
+pub struct PreparedGenerativeJob {
+    pub kind: GenerativeJobKind,
+    pub doc_id: DocId,
+    pub prompt: String,
+    pub layer_name: String,
+    pub target_rect: Rect,
+    pub mask_alpha: Vec<f32>,
+    pub format: PixelFormat,
+    pub request: EditRequest,
+    pub config: ChatGptConfig,
+}
 
 /// The generative layer `p` names (`layer`: an id, or a name or other selector as every layer
 /// command takes it), or the active layer when `p` names none; `None` when that layer is not a
@@ -52,6 +101,406 @@ fn select_enabled(s: &Session) -> std::result::Result<(), String> {
     check_unlocked(s, layer).map_err(|e| e.to_string())
 }
 
+fn mode_supported(mode: ColorMode) -> std::result::Result<(), String> {
+    match mode {
+        ColorMode::Indexed => Err("AI generative tools are not available in Indexed Color mode".into()),
+        ColorMode::Bitmap => Err("AI generative tools are not available in Bitmap mode".into()),
+        ColorMode::Multichannel => Err("AI generative tools are not available in Multichannel mode".into()),
+        _ => Ok(()),
+    }
+}
+
+fn selection_bounds_on_canvas(doc: &Document) -> Option<Rect> {
+    let sel = doc.selection.as_ref()?;
+    let canvas = doc.bounds();
+    let bounds = if sel.default_pixel().first().is_some_and(|v| *v > 0.0) { canvas } else { sel.content_bounds().intersect(&canvas) };
+    (!bounds.is_empty()).then_some(bounds)
+}
+
+/// Enabled rule for `edit.generativeFill`: requires an open document in a supported mode and a
+/// non-empty pixel selection on the canvas.
+pub fn fill_enabled(s: &Session) -> std::result::Result<(), String> {
+    let st = s.active().ok_or_else(|| "no document open".to_string())?;
+    mode_supported(st.doc.mode)?;
+    if selection_bounds_on_canvas(&st.doc).is_none() {
+        return Err("make a selection before running AI Fill".into());
+    }
+    Ok(())
+}
+
+/// Enabled rule for `edit.generativeExpand`: requires an open document in a supported mode.
+pub fn expand_enabled(s: &Session) -> std::result::Result<(), String> {
+    let st = s.active().ok_or_else(|| "no document open".to_string())?;
+    mode_supported(st.doc.mode)
+}
+
+fn always_enabled(_: &Session) -> std::result::Result<(), String> {
+    Ok(())
+}
+
+fn layer_title(prefix: &str, prompt: &str) -> String {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return prefix.to_string();
+    }
+    let snippet: String = trimmed.chars().take(36).collect();
+    if trimmed.chars().count() > 36 { format!("{prefix}: {snippet}…") } else { format!("{prefix}: {snippet}") }
+}
+
+fn resolve_overrides(base: &ChatGptConfig, p: &Value) -> (String, String, u8) {
+    let model = p.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| base.model.clone(), str::to_string);
+    let quality = p
+        .get("quality")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| chatgpt::QUALITIES.contains(&s.as_str()))
+        .unwrap_or_else(|| base.quality.clone());
+    let variations = p
+        .get("variations")
+        .and_then(Value::as_u64)
+        .map(|n| (n as u8).clamp(chatgpt::MIN_VARIATIONS, chatgpt::MAX_VARIATIONS))
+        .unwrap_or(base.variations);
+    (model, quality, variations)
+}
+
+fn context_rect_for_selection(sel: Rect, canvas: Rect) -> Rect {
+    let pad_x = ((sel.width() / 3).max(64)) as i32;
+    let pad_y = ((sel.height() / 3).max(64)) as i32;
+    let x0 = sel.x0.saturating_sub(pad_x).max(canvas.x0);
+    let y0 = sel.y0.saturating_sub(pad_y).max(canvas.y0);
+    let x1 = sel.x1.saturating_add(pad_x).min(canvas.x1);
+    let y1 = sel.y1.saturating_add(pad_y).min(canvas.y1);
+    Rect::new(x0, y0, x1, y1)
+}
+
+fn f32_to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn downscale_if_needed(width: u32, height: u32, rgba: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    let max_side = width.max(height);
+    if max_side <= MAX_API_SIDE {
+        return (width, height, rgba);
+    }
+    let scale = f64::from(MAX_API_SIDE) / f64::from(max_side);
+    let dw = ((f64::from(width) * scale).round() as u32).max(1);
+    let dh = ((f64::from(height) * scale).round() as u32).max(1);
+    let src = chatgpt::DecodedImage { width, height, rgba };
+    let resized = chatgpt::resize_rgba_bilinear(&src, dw, dh);
+    (dw, dh, resized)
+}
+
+/// Prepares a Generative Fill job from the active document's selection.
+pub fn prepare_generative_fill(s: &Session, p: &Value) -> Result<PreparedGenerativeJob> {
+    let bad = |msg: String| EngineError::BadParams { cmd: GENERATIVE_FILL.into(), msg };
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    mode_supported(st.doc.mode).map_err(EngineError::Other)?;
+    let sel_bounds = selection_bounds_on_canvas(&st.doc).ok_or_else(|| bad("make a selection first".into()))?;
+    let sel = st.doc.selection.as_ref().ok_or_else(|| bad("make a selection first".into()))?;
+
+    let cfg = chatgpt::config();
+    if !cfg.is_logged_in() {
+        return Err(EngineError::Other(
+            "ChatGPT AI plug-in is not signed in. Open Filter › Plug-ins › ChatGPT AI Settings… to enter your OpenAI API key.".into(),
+        ));
+    }
+
+    let user_prompt = p.get("prompt").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let api_prompt = if user_prompt.is_empty() { chatgpt::DEFAULT_FILL_PROMPT.to_string() } else { user_prompt.clone() };
+    let (model, quality, variations) = resolve_overrides(&cfg, p);
+
+    let ctx_rect = context_rect_for_selection(sel_bounds, st.doc.bounds());
+    let cw = ctx_rect.width();
+    let ch = ctx_rect.height();
+    let flat = photocraft_compose::render(&st.doc, ctx_rect);
+    let mut img_rgba = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
+    let mut mask_rgba = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
+    let mut mask_alpha = Vec::with_capacity((cw as usize) * (ch as usize));
+
+    for y in ctx_rect.y0..ctx_rect.y1 {
+        for x in ctx_rect.x0..ctx_rect.x1 {
+            let idx = ((y - ctx_rect.y0) as usize) * (cw as usize) + ((x - ctx_rect.x0) as usize);
+            let px = flat.px.get(idx).copied().unwrap_or([0.0; 4]);
+            img_rgba.push(f32_to_u8(px[0]));
+            img_rgba.push(f32_to_u8(px[1]));
+            img_rgba.push(f32_to_u8(px[2]));
+            img_rgba.push(f32_to_u8(px[3]));
+
+            let s_val = sel.sample_channel(x, y, 0).clamp(0.0, 1.0);
+            mask_alpha.push(s_val);
+            // OpenAI /v1/images/edits: alpha = 0 marks regions to edit, alpha = 255 preserves pixels.
+            let keep = if s_val > 0.02 { 0u8 } else { 255u8 };
+            mask_rgba.extend_from_slice(&[0, 0, 0, keep]);
+        }
+    }
+
+    let (api_w, api_h, api_img) = downscale_if_needed(cw, ch, img_rgba);
+    let (_, _, api_mask) = downscale_if_needed(cw, ch, mask_rgba);
+    let image_png = chatgpt::encode_rgba_png(api_w, api_h, &api_img).map_err(EngineError::Other)?;
+    let mask_png = chatgpt::encode_rgba_png(api_w, api_h, &api_mask).map_err(EngineError::Other)?;
+    let size = chatgpt::pick_api_size(api_w, api_h, &model).to_string();
+
+    Ok(PreparedGenerativeJob {
+        kind: GenerativeJobKind::Fill,
+        doc_id: st.doc.id,
+        layer_name: layer_title("Generative Fill", &user_prompt),
+        prompt: user_prompt,
+        target_rect: ctx_rect,
+        mask_alpha,
+        format: st.doc.pixel_format(),
+        request: EditRequest { image_png, mask_png, prompt: api_prompt, model, quality, variations, size },
+        config: cfg,
+    })
+}
+
+/// Resolves crop/expand coordinates `(x, y, width, height)` in original document space from `p`.
+fn resolve_expand_rect(doc: &Document, p: &Value) -> Result<(i32, i32, u32, u32)> {
+    let bad = |msg: String| EngineError::BadParams { cmd: GENERATIVE_EXPAND.into(), msg };
+    let doc_w = doc.size.width;
+    let doc_h = doc.size.height;
+    let has_box = p.get("width").is_some() || p.get("height").is_some() || p.get("x").is_some() || p.get("y").is_some();
+    if has_box {
+        let x = p.get("x").and_then(Value::as_f64).map_or(0, |v| v.round() as i32);
+        let y = p.get("y").and_then(Value::as_f64).map_or(0, |v| v.round() as i32);
+        let w = p.get("width").and_then(Value::as_f64).map(|v| v.round()).filter(|v| *v >= 1.0).ok_or_else(|| bad("`width` must be at least 1".into()))? as u32;
+        let h =
+            p.get("height").and_then(Value::as_f64).map(|v| v.round()).filter(|v| *v >= 1.0).ok_or_else(|| bad("`height` must be at least 1".into()))? as u32;
+        return Ok((x, y, w, h));
+    }
+    let pad = |k: &str| p.get(k).and_then(Value::as_u64).unwrap_or(0) as u32;
+    let (left, top, right, bottom) = (pad("left"), pad("top"), pad("right"), pad("bottom"));
+    if left == 0 && top == 0 && right == 0 && bottom == 0 {
+        return Err(bad("specify crop bounds (`x`, `y`, `width`, `height`) or padding (`left`, `top`, `right`, `bottom`)".into()));
+    }
+    let x = -(left as i32);
+    let y = -(top as i32);
+    let w = doc_w.saturating_add(left).saturating_add(right);
+    let h = doc_h.saturating_add(top).saturating_add(bottom);
+    Ok((x, y, w, h))
+}
+
+/// Computes the uncovered border mask inside the new `(new_w, new_h)` canvas where the original
+/// canvas lands at `orig_rect` in new-canvas coordinates, with a smooth 4px feather along seams.
+fn expand_masks(new_w: u32, new_h: u32, orig_rect: Rect) -> (Vec<u8>, Vec<f32>) {
+    let count = (new_w as usize) * (new_h as usize);
+    let mut mask_rgba = Vec::with_capacity(count * 4);
+    let mut mask_alpha = Vec::with_capacity(count);
+    let feather = 4i32;
+
+    for y in 0..new_h as i32 {
+        for x in 0..new_w as i32 {
+            let inside = x >= orig_rect.x0 && x < orig_rect.x1 && y >= orig_rect.y0 && y < orig_rect.y1;
+            if !inside {
+                // Expanded border: generate here (alpha = 0 in OpenAI mask, alpha = 1.0 in output layer).
+                mask_rgba.extend_from_slice(&[0, 0, 0, 0]);
+                mask_alpha.push(1.0);
+                continue;
+            }
+            // Distance inside the original canvas from any expanded edge.
+            let mut min_dist = i32::MAX;
+            if orig_rect.x0 > 0 {
+                min_dist = min_dist.min(x - orig_rect.x0);
+            }
+            if orig_rect.x1 < new_w as i32 {
+                min_dist = min_dist.min((orig_rect.x1 - 1) - x);
+            }
+            if orig_rect.y0 > 0 {
+                min_dist = min_dist.min(y - orig_rect.y0);
+            }
+            if orig_rect.y1 < new_h as i32 {
+                min_dist = min_dist.min((orig_rect.y1 - 1) - y);
+            }
+            if min_dist < feather {
+                let t = 1.0 - (min_dist as f32 / feather as f32);
+                let keep = if min_dist < 2 { 0u8 } else { 255u8 };
+                mask_rgba.extend_from_slice(&[0, 0, 0, keep]);
+                mask_alpha.push(t.clamp(0.0, 1.0));
+            } else {
+                mask_rgba.extend_from_slice(&[0, 0, 0, 255]);
+                mask_alpha.push(0.0);
+            }
+        }
+    }
+    (mask_rgba, mask_alpha)
+}
+
+/// Prepares a Generative Expand job for cropping/expanding the canvas and outpainting the borders.
+pub fn prepare_generative_expand(s: &Session, p: &Value) -> Result<PreparedGenerativeJob> {
+    let bad = |msg: String| EngineError::BadParams { cmd: GENERATIVE_EXPAND.into(), msg };
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    mode_supported(st.doc.mode).map_err(EngineError::Other)?;
+
+    let cfg = chatgpt::config();
+    if !cfg.is_logged_in() {
+        return Err(EngineError::Other(
+            "ChatGPT AI plug-in is not signed in. Open Filter › Plug-ins › ChatGPT AI Settings… to enter your OpenAI API key.".into(),
+        ));
+    }
+
+    let (x, y, new_w, new_h) = resolve_expand_rect(&st.doc, p)?;
+    let doc_w = st.doc.size.width as i32;
+    let doc_h = st.doc.size.height as i32;
+    let orig_in_new = Rect::new(-x, -y, doc_w - x, doc_h - y).intersect(&Rect::new(0, 0, new_w as i32, new_h as i32));
+    if orig_in_new.width() == new_w && orig_in_new.height() == new_h {
+        return Err(bad("expand the crop frame beyond the current canvas edges to use Generative Expand".into()));
+    }
+
+    let user_prompt = p.get("prompt").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let api_prompt = if user_prompt.is_empty() { chatgpt::DEFAULT_EXPAND_PROMPT.to_string() } else { user_prompt.clone() };
+    let (model, quality, variations) = resolve_overrides(&cfg, p);
+
+    let flat = photocraft_compose::flatten(&st.doc);
+    let mut img_rgba = vec![0u8; (new_w as usize) * (new_h as usize) * 4];
+    for ny in orig_in_new.y0..orig_in_new.y1 {
+        let oy = ny + y;
+        for nx in orig_in_new.x0..orig_in_new.x1 {
+            let ox = nx + x;
+            let src_idx = (oy as usize) * (st.doc.size.width as usize) + (ox as usize);
+            let dst_idx = ((ny as usize) * (new_w as usize) + (nx as usize)) * 4;
+            if let Some(px) = flat.px.get(src_idx) {
+                img_rgba[dst_idx] = f32_to_u8(px[0]);
+                img_rgba[dst_idx + 1] = f32_to_u8(px[1]);
+                img_rgba[dst_idx + 2] = f32_to_u8(px[2]);
+                img_rgba[dst_idx + 3] = f32_to_u8(px[3]);
+            }
+        }
+    }
+
+    let (mask_rgba, mask_alpha) = expand_masks(new_w, new_h, orig_in_new);
+    let (api_w, api_h, api_img) = downscale_if_needed(new_w, new_h, img_rgba);
+    let (_, _, api_mask) = downscale_if_needed(new_w, new_h, mask_rgba);
+    let image_png = chatgpt::encode_rgba_png(api_w, api_h, &api_img).map_err(EngineError::Other)?;
+    let mask_png = chatgpt::encode_rgba_png(api_w, api_h, &api_mask).map_err(EngineError::Other)?;
+    let size = chatgpt::pick_api_size(api_w, api_h, &model).to_string();
+
+    let delete_cropped = p.get("deleteCroppedPixels").and_then(Value::as_bool).unwrap_or(false);
+    let crop_params = json!({
+        "x": x,
+        "y": y,
+        "width": new_w,
+        "height": new_h,
+        "deleteCroppedPixels": delete_cropped,
+    });
+
+    Ok(PreparedGenerativeJob {
+        kind: GenerativeJobKind::Expand { crop_params },
+        doc_id: st.doc.id,
+        layer_name: layer_title("Generative Expand", &user_prompt),
+        prompt: user_prompt,
+        target_rect: Rect::new(0, 0, new_w as i32, new_h as i32),
+        mask_alpha,
+        format: st.doc.pixel_format(),
+        request: EditRequest { image_png, mask_png, prompt: api_prompt, model, quality, variations, size },
+        config: cfg,
+    })
+}
+
+/// Runs the prepared OpenAI image edit call and builds ready-to-land PhotoCraft [`Surface`]s.
+/// Safe to execute on a background worker thread.
+pub fn run_prepared_job(job: &PreparedGenerativeJob) -> std::result::Result<Vec<Surface>, String> {
+    let decoded = chatgpt::edit_images(&job.config, &job.request)?;
+    let surfaces = decoded
+        .iter()
+        .map(|img| chatgpt::build_variation_surface(img, job.target_rect, &job.mask_alpha, job.format))
+        .collect();
+    Ok(surfaces)
+}
+
+/// Lands generated variations onto the document as a new Generative Layer (running the expand crop
+/// first when `job.kind` is [`GenerativeJobKind::Expand`]).
+pub fn apply_generative_result(s: &mut Session, job: &PreparedGenerativeJob, variations: Vec<Surface>) -> Result<Value> {
+    if variations.is_empty() {
+        return Err(EngineError::Other("OpenAI returned no generated variations".into()));
+    }
+    if let GenerativeJobKind::Expand { crop_params } = &job.kind {
+        s.execute("image.crop", crop_params.clone())?;
+    }
+    let history_label = match job.kind {
+        GenerativeJobKind::Fill => "Generative Fill",
+        GenerativeJobKind::Expand { .. } => "Generative Expand",
+    };
+    let count = variations.len();
+    let layer_id = s.edit(history_label, |doc, active| {
+        let mut layer = Layer::raster(job.layer_name.clone(), doc.pixel_format());
+        if let Some(surf) = layer.surface_mut() {
+            *surf = variations[0].clone();
+        }
+        layer.generative = Some(Arc::new(Generative::new(job.prompt.clone(), variations)));
+        let place = crate::layer_place::new_plain_layer(doc, *active, false, false);
+        let id = crate::layer_place::insert_new(doc, *active, layer, place);
+        if matches!(job.kind, GenerativeJobKind::Fill) {
+            doc.selection = None;
+        }
+        *active = Some(id);
+        Ok(id)
+    })?;
+    Ok(json!({
+        "layer": layer_id.0,
+        "variations": count,
+        "prompt": job.prompt,
+        "model": job.request.model,
+    }))
+}
+
+fn run_generative_fill(s: &mut Session, p: &Value) -> Result<Value> {
+    let job = prepare_generative_fill(s, p)?;
+    let variations = run_prepared_job(&job).map_err(EngineError::Other)?;
+    apply_generative_result(s, &job, variations)
+}
+
+fn run_generative_expand(s: &mut Session, p: &Value) -> Result<Value> {
+    let job = prepare_generative_expand(s, p)?;
+    let variations = run_prepared_job(&job).map_err(EngineError::Other)?;
+    apply_generative_result(s, &job, variations)
+}
+
+fn run_chatgpt_settings(_s: &mut Session, p: &Value) -> Result<Value> {
+    let persist = p.get("persist").and_then(Value::as_bool).unwrap_or(true);
+    let mut cfg = chatgpt::config();
+    let mut changed = false;
+
+    if p.get("logout").and_then(Value::as_bool) == Some(true) {
+        cfg = chatgpt::logout(persist).map_err(EngineError::Other)?;
+        return Ok(cfg.public_json());
+    }
+    if let Some(key) = p.get("apiKey").and_then(Value::as_str) {
+        cfg.api_key = key.to_string();
+        changed = true;
+    }
+    if let Some(url) = p.get("baseUrl").and_then(Value::as_str) {
+        cfg.base_url = url.to_string();
+        changed = true;
+    }
+    if let Some(model) = p.get("model").and_then(Value::as_str) {
+        cfg.model = model.to_string();
+        changed = true;
+    }
+    if let Some(quality) = p.get("quality").and_then(Value::as_str) {
+        cfg.quality = quality.to_string();
+        changed = true;
+    }
+    if let Some(n) = p.get("variations").and_then(Value::as_u64) {
+        cfg.variations = (n as u8).clamp(chatgpt::MIN_VARIATIONS, chatgpt::MAX_VARIATIONS);
+        changed = true;
+    }
+    if let Some(org) = p.get("organization").and_then(Value::as_str) {
+        cfg.organization = org.to_string();
+        changed = true;
+    }
+    if changed {
+        cfg = chatgpt::set_config(cfg, persist).map_err(EngineError::Other)?;
+    }
+
+    let mut reply = cfg.public_json();
+    if p.get("test").and_then(Value::as_bool) == Some(true) {
+        let status = chatgpt::test_connection(&cfg).map_err(EngineError::Other)?;
+        if let Some(obj) = reply.as_object_mut() {
+            obj.insert("connection".into(), serde_json::to_value(status).unwrap_or(Value::Null));
+        }
+    }
+    Ok(reply)
+}
+
 fn select_variation(s: &mut Session, p: &Value) -> Result<Value> {
     let bad = |msg: String| EngineError::BadParams { cmd: SELECT_VARIATION.into(), msg };
     let layer = generative_target(s, p)?.ok_or_else(|| bad("select a generative layer first".into()))?;
@@ -75,16 +524,168 @@ fn select_variation(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"layer": layer.0, "index": index}))
 }
 
-/// The generative layer's commands.
+/// The generative layer and ChatGPT / OpenAI AI commands.
 pub fn specs() -> Vec<CommandSpec> {
-    vec![CommandSpec {
-        id: SELECT_VARIATION,
-        label: "Generative Variation",
-        menu: &[],
-        shortcut: None,
-        params: r#"{"index":uint,"layer":id?} makes the active generative layer (or `layer`) show variation `index` (0 = the first)."#,
-        enabled: select_enabled,
-        run: select_variation,
-        journal: true,
-    }]
+    vec![
+        CommandSpec {
+            id: GENERATIVE_FILL,
+            label: "AI Fill…",
+            menu: &["Edit"],
+            shortcut: None,
+            params: r#"{"prompt":str?,"variations":1..4?,"model":str?,"quality":str?} fills the active selection with OpenAI's Images API and adds a generative layer."#,
+            enabled: fill_enabled,
+            run: run_generative_fill,
+            journal: true,
+        },
+        CommandSpec {
+            id: GENERATIVE_EXPAND,
+            label: "Generative Expand…",
+            menu: &["Edit"],
+            shortcut: None,
+            params: r#"{"x":int?,"y":int?,"width":uint?,"height":uint?,"left":uint?,"top":uint?,"right":uint?,"bottom":uint?,"prompt":str?,"variations":1..4?,"model":str?,"quality":str?,"deleteCroppedPixels":bool?} expands the canvas and fills the new borders with OpenAI's Images API."#,
+            enabled: expand_enabled,
+            run: run_generative_expand,
+            journal: true,
+        },
+        CommandSpec {
+            id: SELECT_VARIATION,
+            label: "Generative Variation",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"index":uint,"layer":id?} makes the active generative layer (or `layer`) show variation `index` (0 = the first)."#,
+            enabled: select_enabled,
+            run: select_variation,
+            journal: true,
+        },
+        CommandSpec {
+            id: CHATGPT_SETTINGS,
+            label: "ChatGPT AI Settings…",
+            menu: &["Filter", "Plug-ins"],
+            shortcut: None,
+            params: r#"{"apiKey":str?,"baseUrl":str?,"model":str?,"quality":str?,"variations":1..4?,"organization":str?,"logout":bool?,"test":bool?,"persist":bool?} configures the built-in ChatGPT / OpenAI image plug-in."#,
+            enabled: always_enabled,
+            run: run_chatgpt_settings,
+            journal: false,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    static CFG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            buf.extend_from_slice(&rgba);
+        }
+        chatgpt::encode_rgba_png(w, h, &buf).unwrap()
+    }
+
+    fn spawn_edit_mock(colors: &[[u8; 4]]) -> String {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let data: Vec<Value> = colors.iter().map(|c| json!({"b64_json": b64.encode(solid_png(16, 16, *c))})).collect();
+        let body = json!({"data": data}).to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_length: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && req_buf.len() >= end + content_length.unwrap_or(0)
+                {
+                    break;
+                }
+            }
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(response.as_bytes());
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn generative_fill_creates_generative_layer_with_variations() {
+        let _guard = CFG_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = chatgpt::config();
+        let base_url = spawn_edit_mock(&[[255, 0, 0, 255], [0, 255, 0, 255]]);
+        chatgpt::set_config(ChatGptConfig { api_key: "sk-test-fill-1234".into(), base_url, variations: 2, ..ChatGptConfig::default() }, false).unwrap();
+
+        let mut s = crate::session();
+        s.execute("file.new", json!({"width": 32, "height": 32, "background": "#ffffff"})).unwrap();
+        assert!(fill_enabled(&s).is_err(), "no selection yet");
+        s.execute("select.rect", json!({"x": 8, "y": 8, "width": 16, "height": 16})).unwrap();
+        assert!(fill_enabled(&s).is_ok());
+
+        let r = s.execute(GENERATIVE_FILL, json!({"prompt": "red cube", "variations": 2})).unwrap();
+        assert_eq!(r["variations"], 2);
+        let layer_id = LayerId(r["layer"].as_u64().unwrap());
+        let doc = &s.active().unwrap().doc;
+        assert!(doc.selection.is_none(), "selection cleared after landing generative fill");
+        let layer = doc.layer(layer_id).unwrap();
+        assert_eq!(layer.name, "Generative Fill: red cube");
+        let g = layer.generative.as_ref().expect("generative layer data attached");
+        assert_eq!(g.prompt, "red cube");
+        assert_eq!(g.variations.len(), 2);
+        // Inside selection is red (variation 0), outside selection is transparent.
+        assert!(layer.surface().unwrap().rgba(16, 16)[0] > 0.9);
+        assert!(layer.surface().unwrap().rgba(1, 1)[3] < 0.01);
+
+        // Switching to variation 1 updates pixels to green.
+        s.execute(SELECT_VARIATION, json!({"index": 1})).unwrap();
+        let shown = s.active().unwrap().doc.layer(layer_id).unwrap().surface().unwrap();
+        assert!(shown.rgba(16, 16)[1] > 0.9);
+
+        let _ = chatgpt::set_config(prev, false);
+    }
+
+    #[test]
+    fn generative_expand_enlarges_canvas_and_fills_borders() {
+        let _guard = CFG_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = chatgpt::config();
+        let base_url = spawn_edit_mock(&[[0, 0, 255, 255]]);
+        chatgpt::set_config(ChatGptConfig { api_key: "sk-test-expand-1234".into(), base_url, variations: 1, ..ChatGptConfig::default() }, false).unwrap();
+
+        let mut s = crate::session();
+        s.execute("file.new", json!({"width": 20, "height": 20, "background": "#ff0000"})).unwrap();
+        let r = s.execute(GENERATIVE_EXPAND, json!({"left": 10, "right": 10, "top": 5, "bottom": 5, "prompt": "blue sky"})).unwrap();
+        assert_eq!(r["variations"], 1);
+        let st = s.active().unwrap();
+        assert_eq!((st.doc.size.width, st.doc.size.height), (40, 30));
+        let layer_id = LayerId(r["layer"].as_u64().unwrap());
+        let layer = st.doc.layer(layer_id).unwrap();
+        assert!(layer.generative.is_some());
+        // Expanded left border has blue generated pixels; center of original canvas stays transparent on the expand layer.
+        assert!(layer.surface().unwrap().rgba(2, 15)[2] > 0.9);
+        assert!(layer.surface().unwrap().rgba(20, 15)[3] < 0.01);
+
+        let _ = chatgpt::set_config(prev, false);
+    }
 }

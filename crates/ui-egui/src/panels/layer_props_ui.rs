@@ -718,9 +718,44 @@ pub fn properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer, com
         LayerContent::Smart(sm) => smart_object_section(app, ui, layer.id, sm.interpolation),
         _ => {}
     }
+    if let Some(generative) = layer.generative.as_ref() {
+        generative_section(app, ui, layer.id, generative);
+    }
     // Re-read: a section above may have changed the layer (e.g. point to paragraph type).
     let content = app.session.active().and_then(|s| s.doc.layer(layer.id)).map_or_else(|| layer.content.clone(), |l| l.content.clone());
     quick_actions_section(app, ui, &content);
+}
+
+/// Properties section for a Generative Layer: shows the prompt and lets the user switch between
+/// generated variations via `layer.generative.selectVariation`.
+fn generative_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer_id: LayerId, generative: &photocraft_doc::Generative) {
+    let mut picked: Option<usize> = None;
+    let prompt_text = if generative.prompt.trim().is_empty() { tl!("(Auto fill / expand)").to_string() } else { generative.prompt.clone() };
+    let count = generative.variations.len();
+    let selected = generative.selected;
+    Section::new(tl!("Generative Layer")).show(ui, |ui, _| {
+        ui.small(tl!("Prompt:"));
+        ui.label(&prompt_text);
+        ui.add_space(4.0);
+        ui.small(tl!("Variations:"));
+        ui.horizontal_wrapped(|ui| {
+            for idx in 0..count {
+                let label = format!("#{}", idx + 1);
+                if ui.selectable_label(idx == selected, label).clicked() && idx != selected {
+                    picked = Some(idx);
+                }
+            }
+        });
+    });
+    if let Some(index) = picked {
+        let cmd = CommandRef::with_params(
+            photocraft_engine::generative_cmds::SELECT_VARIATION,
+            json!({"layer": layer_id.0, "index": index}),
+        );
+        if let Err(err) = crate::menus::invoke(app, &ui.ctx().clone(), cmd.id.as_str(), cmd.params) {
+            crate::notices::error(app, err);
+        }
+    }
 }
 
 /// The Transform section of the path components Path Selection has selected, when there are any: for a layer's path

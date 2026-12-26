@@ -55,7 +55,6 @@ fn none_is_a_catalog_row_seen_by_parity() {
     assert_eq!(
         missing,
         [
-            "AI Fill… (`edit.generativeFill`)",
             "Convert to Dynamic Text › Circle (`type.dynamicText.circle`)",
             "Convert to Dynamic Text › Arch (`type.dynamicText.arch`)",
             "Convert to Dynamic Text › Bow (`type.dynamicText.bow`)"

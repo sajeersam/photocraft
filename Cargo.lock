@@ -7216,6 +7216,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "unicode-normalization",
+ "ureq",
  "wat",
  "web-time",
  "winsafe",

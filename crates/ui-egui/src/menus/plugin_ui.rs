@@ -43,21 +43,40 @@ pub fn rows(app: &PhotocraftApp, rows: &mut Vec<Row>) {
     if !extra.is_empty() {
         extra.push(Row::separator(&path));
     }
+    let install_at = at + extra.len();
     for (k, it) in extra.into_iter().enumerate() {
         rows.insert(at + k, it);
+    }
+    // Built-in ChatGPT / OpenAI AI plug-in settings sit right below "Install Plug-in…".
+    if !rows.iter().any(|r| r.command.id == photocraft_engine::generative_cmds::CHATGPT_SETTINGS) {
+        let after = (install_at + 1).min(rows.len());
+        rows.insert(after, Row::separator(&path));
+        rows.insert(after + 1, Row::new(&path, photocraft_engine::generative_cmds::CHATGPT_SETTINGS, "ChatGPT AI Settings…").enabled(true));
     }
 }
 
 /// Enabled state of a plug-in menu item (`None` for other ids).
 pub fn is_enabled(app: &PhotocraftApp, id: &str) -> Option<bool> {
+    if id == photocraft_engine::generative_cmds::CHATGPT_SETTINGS {
+        return Some(true);
+    }
     let pid = id.strip_prefix(PREFIX)?;
     Some(photocraft_plugins::registry::get(pid).is_some() && app.session.is_enabled("plugin.run"))
 }
 
-/// Runs a plug-in menu item: straight away when it has no parameters (or params were given),
-/// else through its dialog. "Install Plug-in…" without params opens its path dialog.
+/// Runs a plug-in or built-in ChatGPT AI menu item: straight away when params were given (or a
+/// filter plug-in takes no parameters), else opens its dialog.
 pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let given = params.as_object().is_some_and(|o| !o.is_empty());
+    if id == photocraft_engine::generative_cmds::CHATGPT_SETTINGS && !given {
+        return Some(Ok(crate::chatgpt_ui::open_settings(app)));
+    }
+    if id == photocraft_engine::generative_cmds::GENERATIVE_FILL && !given {
+        return Some(crate::chatgpt_ui::open_fill_dialog(app));
+    }
+    if id == photocraft_engine::generative_cmds::GENERATIVE_EXPAND && !given {
+        return Some(crate::chatgpt_ui::open_expand_from_crop(app));
+    }
     if id == "plugin.install" && !given {
         return Some(crate::filter_dialog::open(app, "plugin.install").map(|d| json!({"dialog": d.value().to_string()})));
     }

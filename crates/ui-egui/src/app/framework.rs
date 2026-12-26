@@ -964,7 +964,7 @@ impl PhotocraftApp {
     /// Whether a dialog is open, PhotoCraft's own or a framework one: the canvas, shortcuts, menus and tools under it
     /// take no input.
     pub fn dialog_open(&self) -> bool {
-        !self.framework.dialogs.stack().is_empty()
+        !self.framework.dialogs.stack().is_empty() || crate::chatgpt_ui::dialog_open(self)
     }
 
     /// How many dialogs are open, PhotoCraft's own and framework ones.
