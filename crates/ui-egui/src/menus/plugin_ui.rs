@@ -47,29 +47,41 @@ pub fn rows(app: &PhotocraftApp, rows: &mut Vec<Row>) {
     for (k, it) in extra.into_iter().enumerate() {
         rows.insert(at + k, it);
     }
-    // Built-in ChatGPT / OpenAI AI plug-in settings sit right below "Install Plug-in…".
-    if !rows.iter().any(|r| r.command.id == photocraft_engine::generative_cmds::CHATGPT_SETTINGS) {
-        let after = (install_at + 1).min(rows.len());
+    // Built-in ChatGPT (OpenAI) and Google Gemini AI plug-in settings sit right below "Install Plug-in…".
+    let mut after = (install_at + 1).min(rows.len());
+    let has_chatgpt = rows.iter().any(|r| r.command.id == photocraft_engine::generative_cmds::CHATGPT_SETTINGS);
+    let has_gemini = rows.iter().any(|r| r.command.id == photocraft_engine::generative_cmds::GEMINI_SETTINGS);
+    if !has_chatgpt || !has_gemini {
         rows.insert(after, Row::separator(&path));
-        rows.insert(after + 1, Row::new(&path, photocraft_engine::generative_cmds::CHATGPT_SETTINGS, "ChatGPT AI Settings…").enabled(true));
+        after += 1;
+        if !has_chatgpt {
+            rows.insert(after, Row::new(&path, photocraft_engine::generative_cmds::CHATGPT_SETTINGS, "ChatGPT AI Settings…").enabled(true));
+            after += 1;
+        }
+        if !has_gemini {
+            rows.insert(after, Row::new(&path, photocraft_engine::generative_cmds::GEMINI_SETTINGS, "Gemini AI Settings…").enabled(true));
+        }
     }
 }
 
 /// Enabled state of a plug-in menu item (`None` for other ids).
 pub fn is_enabled(app: &PhotocraftApp, id: &str) -> Option<bool> {
-    if id == photocraft_engine::generative_cmds::CHATGPT_SETTINGS {
+    if matches!(id, photocraft_engine::generative_cmds::CHATGPT_SETTINGS | photocraft_engine::generative_cmds::GEMINI_SETTINGS) {
         return Some(true);
     }
     let pid = id.strip_prefix(PREFIX)?;
     Some(photocraft_plugins::registry::get(pid).is_some() && app.session.is_enabled("plugin.run"))
 }
 
-/// Runs a plug-in or built-in ChatGPT AI menu item: straight away when params were given (or a
-/// filter plug-in takes no parameters), else opens its dialog.
+/// Runs a plug-in or built-in ChatGPT / Gemini AI menu item: straight away when params were given
+/// (or a filter plug-in takes no parameters), else opens its dialog.
 pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let given = params.as_object().is_some_and(|o| !o.is_empty());
     if id == photocraft_engine::generative_cmds::CHATGPT_SETTINGS && !given {
         return Some(Ok(crate::chatgpt_ui::open_settings(app)));
+    }
+    if id == photocraft_engine::generative_cmds::GEMINI_SETTINGS && !given {
+        return Some(Ok(crate::chatgpt_ui::open_gemini_settings(app)));
     }
     if id == photocraft_engine::generative_cmds::GENERATIVE_FILL && !given {
         return Some(crate::chatgpt_ui::open_fill_dialog(app));

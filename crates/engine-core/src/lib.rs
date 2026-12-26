@@ -27,6 +27,7 @@ pub mod document_fonts;
 pub mod filter_layer;
 pub mod filters;
 pub mod filters_ext;
+pub mod gemini;
 mod group_options;
 pub mod guide_layout;
 pub mod hidden_target;

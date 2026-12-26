@@ -1,9 +1,10 @@
-//! Generative layer commands and built-in ChatGPT / OpenAI generative tools:
+//! Generative layer commands and built-in ChatGPT (OpenAI) + Google Gemini generative tools:
 //!
-//! - `edit.generativeFill`: Generative Fill on the active selection via OpenAI `/v1/images/edits`.
-//! - `edit.generativeExpand`: Generative Expand (outpaint expanded canvas borders) via OpenAI `/v1/images/edits`.
+//! - `edit.generativeFill`: Generative Fill on the active selection via OpenAI or Google Gemini.
+//! - `edit.generativeExpand`: Generative Expand (outpaint expanded canvas borders) via OpenAI or Google Gemini.
 //! - `layer.generative.selectVariation`: Switch the shown variation of a generative layer.
 //! - `plugin.chatgpt.settings`: Inspect, save, test, or sign out of the ChatGPT / OpenAI plug-in.
+//! - `plugin.gemini.settings`: Inspect, save, test, or sign out of the Google Gemini plug-in.
 //!
 //! Like a smart object, a generative layer is its own kind of layer (#17243): a transform moves
 //! every variation (`transform_cmds`), painting its pixels is refused until Layer › Rasterize ›
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::chatgpt::{self, ChatGptConfig, EditRequest};
 use crate::commands::CommandSpec;
+use crate::gemini::{self, GeminiConfig, GeminiEditRequest};
 use crate::{EngineError, Result, Session};
 
 /// Generative Fill (menu id already in `menu_catalog.rs`).
@@ -34,19 +36,77 @@ pub const SELECT_VARIATION: &str = "layer.generative.selectVariation";
 /// Reads or updates the built-in ChatGPT / OpenAI plug-in credentials and model preferences.
 pub const CHATGPT_SETTINGS: &str = "plugin.chatgpt.settings";
 
+/// Reads or updates the built-in Google Gemini plug-in credentials and model preferences.
+pub const GEMINI_SETTINGS: &str = "plugin.gemini.settings";
+
 /// The refusal of a pixel edit (a brush stroke, a fill) on a generative layer: as on a smart
 /// object, its pixels are only painted once it is rasterized.
 pub const PAINT_REFUSAL: &str =
     "this generative layer must be rasterized before its pixels can be edited (Layer › Rasterize › Layer); its other variations will no longer be available";
 
-/// Maximum longest side sent to OpenAI Images API (results are resampled cleanly back to target size).
+/// Maximum longest side sent to the remote image editing API.
 const MAX_API_SIDE: u32 = 1536;
+
+/// Built-in generative AI provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiProvider {
+    ChatGpt,
+    Gemini,
+}
+
+impl AiProvider {
+    /// Parses a provider id (`"chatgpt"`, `"openai"`, `"gemini"`, `"google"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chatgpt" | "openai" => Some(Self::ChatGpt),
+            "gemini" | "google" => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+
+    /// Stable machine identifier used in command params and JSON responses.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "chatgpt",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    /// Human-readable display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT",
+            Self::Gemini => "Gemini",
+        }
+    }
+
+    /// Whether this provider currently has a configured API key.
+    pub fn is_logged_in(self) -> bool {
+        match self {
+            Self::ChatGpt => chatgpt::is_logged_in(),
+            Self::Gemini => gemini::is_logged_in(),
+        }
+    }
+
+    /// Picks the best default provider when the caller did not specify one: uses whichever provider
+    /// is signed in, preferring ChatGPT if both or neither are signed in.
+    pub fn default_active() -> Self {
+        if !chatgpt::is_logged_in() && gemini::is_logged_in() { Self::Gemini } else { Self::ChatGpt }
+    }
+}
 
 /// Kind of prepared generative request.
 #[derive(Clone, Debug)]
 pub enum GenerativeJobKind {
     Fill,
     Expand { crop_params: Value },
+}
+
+/// Provider-specific payload carried by a [`PreparedGenerativeJob`].
+#[derive(Clone, Debug)]
+pub enum PreparedBackend {
+    ChatGpt { config: ChatGptConfig, request: EditRequest },
+    Gemini { config: GeminiConfig, request: GeminiEditRequest },
 }
 
 /// Self-contained generative job prepared from the active document.
@@ -63,8 +123,25 @@ pub struct PreparedGenerativeJob {
     pub target_rect: Rect,
     pub mask_alpha: Vec<f32>,
     pub format: PixelFormat,
-    pub request: EditRequest,
-    pub config: ChatGptConfig,
+    pub backend: PreparedBackend,
+}
+
+impl PreparedGenerativeJob {
+    /// Which AI provider this prepared job targets.
+    pub fn provider(&self) -> AiProvider {
+        match &self.backend {
+            PreparedBackend::ChatGpt { .. } => AiProvider::ChatGpt,
+            PreparedBackend::Gemini { .. } => AiProvider::Gemini,
+        }
+    }
+
+    /// The model id this prepared job will call.
+    pub fn model(&self) -> &str {
+        match &self.backend {
+            PreparedBackend::ChatGpt { request, .. } => &request.model,
+            PreparedBackend::Gemini { request, .. } => &request.model,
+        }
+    }
 }
 
 /// The generative layer `p` names (`layer`: an id, or a name or other selector as every layer
@@ -147,7 +224,14 @@ fn layer_title(prefix: &str, prompt: &str) -> String {
     if trimmed.chars().count() > 36 { format!("{prefix}: {snippet}…") } else { format!("{prefix}: {snippet}") }
 }
 
-fn resolve_overrides(base: &ChatGptConfig, p: &Value) -> (String, String, u8) {
+fn resolve_provider(cmd: &str, p: &Value) -> Result<AiProvider> {
+    let Some(raw) = p.get("provider").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(AiProvider::default_active());
+    };
+    AiProvider::parse(raw).ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: format!("unknown AI provider `{raw}` (expected `chatgpt` or `gemini`)") })
+}
+
+fn resolve_chatgpt_overrides(base: &ChatGptConfig, p: &Value) -> (String, String, u8) {
     let model = p.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| base.model.clone(), str::to_string);
     let quality = p
         .get("quality")
@@ -161,6 +245,78 @@ fn resolve_overrides(base: &ChatGptConfig, p: &Value) -> (String, String, u8) {
         .map(|n| (n as u8).clamp(chatgpt::MIN_VARIATIONS, chatgpt::MAX_VARIATIONS))
         .unwrap_or(base.variations);
     (model, quality, variations)
+}
+
+fn resolve_gemini_overrides(base: &GeminiConfig, p: &Value) -> (String, String, u8) {
+    let model = p
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| base.model.clone(), |s| s.strip_prefix("models/").unwrap_or(s).to_string());
+    let image_size = p
+        .get("imageSize")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| base.image_size.clone(), str::to_string);
+    let variations = p
+        .get("variations")
+        .and_then(Value::as_u64)
+        .map(|n| (n as u8).clamp(chatgpt::MIN_VARIATIONS, chatgpt::MAX_VARIATIONS))
+        .unwrap_or(base.variations);
+    (model, image_size, variations)
+}
+
+struct ApiInputs<'a> {
+    width: u32,
+    height: u32,
+    image_rgba: &'a [u8],
+    mask_rgba: &'a [u8],
+    prompt: String,
+    is_expand: bool,
+}
+
+fn build_backend(provider: AiProvider, p: &Value, input: ApiInputs<'_>) -> Result<PreparedBackend> {
+    let image_png = chatgpt::encode_rgba_png(input.width, input.height, input.image_rgba).map_err(EngineError::Other)?;
+    match provider {
+        AiProvider::ChatGpt => {
+            let cfg = chatgpt::config();
+            if !cfg.is_logged_in() {
+                return Err(EngineError::Other(
+                    "ChatGPT AI plug-in is not signed in. Open Filter › Plug-ins › ChatGPT AI Settings… to enter your OpenAI API key.".into(),
+                ));
+            }
+            let mask_png = chatgpt::encode_rgba_png(input.width, input.height, input.mask_rgba).map_err(EngineError::Other)?;
+            let (model, quality, variations) = resolve_chatgpt_overrides(&cfg, p);
+            let size = chatgpt::pick_api_size(input.width, input.height, &model).to_string();
+            Ok(PreparedBackend::ChatGpt { config: cfg, request: EditRequest { image_png, mask_png, prompt: input.prompt, model, quality, variations, size } })
+        }
+        AiProvider::Gemini => {
+            let cfg = gemini::config();
+            if !cfg.is_logged_in() {
+                return Err(EngineError::Other(
+                    "Gemini AI plug-in is not signed in. Open Filter › Plug-ins › Gemini AI Settings… to enter your Google Gemini API key.".into(),
+                ));
+            }
+            let mask_bw_png = gemini::encode_bw_mask_png(input.width, input.height, input.mask_rgba).map_err(EngineError::Other)?;
+            let (model, image_size, variations) = resolve_gemini_overrides(&cfg, p);
+            let aspect_ratio = gemini::pick_aspect_ratio(input.width, input.height).to_string();
+            Ok(PreparedBackend::Gemini {
+                config: cfg,
+                request: GeminiEditRequest {
+                    image_png,
+                    mask_bw_png,
+                    prompt: input.prompt,
+                    model,
+                    image_size,
+                    aspect_ratio,
+                    variations,
+                    is_expand: input.is_expand,
+                },
+            })
+        }
+    }
 }
 
 fn context_rect_for_selection(sel: Rect, canvas: Rect) -> Rect {
@@ -197,17 +353,10 @@ pub fn prepare_generative_fill(s: &Session, p: &Value) -> Result<PreparedGenerat
     mode_supported(st.doc.mode).map_err(EngineError::Other)?;
     let sel_bounds = selection_bounds_on_canvas(&st.doc).ok_or_else(|| bad("make a selection first".into()))?;
     let sel = st.doc.selection.as_ref().ok_or_else(|| bad("make a selection first".into()))?;
-
-    let cfg = chatgpt::config();
-    if !cfg.is_logged_in() {
-        return Err(EngineError::Other(
-            "ChatGPT AI plug-in is not signed in. Open Filter › Plug-ins › ChatGPT AI Settings… to enter your OpenAI API key.".into(),
-        ));
-    }
+    let provider = resolve_provider(GENERATIVE_FILL, p)?;
 
     let user_prompt = p.get("prompt").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let api_prompt = if user_prompt.is_empty() { chatgpt::DEFAULT_FILL_PROMPT.to_string() } else { user_prompt.clone() };
-    let (model, quality, variations) = resolve_overrides(&cfg, p);
 
     let ctx_rect = context_rect_for_selection(sel_bounds, st.doc.bounds());
     let cw = ctx_rect.width();
@@ -228,7 +377,7 @@ pub fn prepare_generative_fill(s: &Session, p: &Value) -> Result<PreparedGenerat
 
             let s_val = sel.sample_channel(x, y, 0).clamp(0.0, 1.0);
             mask_alpha.push(s_val);
-            // OpenAI /v1/images/edits: alpha = 0 marks regions to edit, alpha = 255 preserves pixels.
+            // alpha = 0 marks regions to edit, alpha = 255 preserves pixels.
             let keep = if s_val > 0.02 { 0u8 } else { 255u8 };
             mask_rgba.extend_from_slice(&[0, 0, 0, keep]);
         }
@@ -236,9 +385,11 @@ pub fn prepare_generative_fill(s: &Session, p: &Value) -> Result<PreparedGenerat
 
     let (api_w, api_h, api_img) = downscale_if_needed(cw, ch, img_rgba);
     let (_, _, api_mask) = downscale_if_needed(cw, ch, mask_rgba);
-    let image_png = chatgpt::encode_rgba_png(api_w, api_h, &api_img).map_err(EngineError::Other)?;
-    let mask_png = chatgpt::encode_rgba_png(api_w, api_h, &api_mask).map_err(EngineError::Other)?;
-    let size = chatgpt::pick_api_size(api_w, api_h, &model).to_string();
+    let backend = build_backend(
+        provider,
+        p,
+        ApiInputs { width: api_w, height: api_h, image_rgba: &api_img, mask_rgba: &api_mask, prompt: api_prompt, is_expand: false },
+    )?;
 
     Ok(PreparedGenerativeJob {
         kind: GenerativeJobKind::Fill,
@@ -248,8 +399,7 @@ pub fn prepare_generative_fill(s: &Session, p: &Value) -> Result<PreparedGenerat
         target_rect: ctx_rect,
         mask_alpha,
         format: st.doc.pixel_format(),
-        request: EditRequest { image_png, mask_png, prompt: api_prompt, model, quality, variations, size },
-        config: cfg,
+        backend,
     })
 }
 
@@ -291,12 +441,10 @@ fn expand_masks(new_w: u32, new_h: u32, orig_rect: Rect) -> (Vec<u8>, Vec<f32>) 
         for x in 0..new_w as i32 {
             let inside = x >= orig_rect.x0 && x < orig_rect.x1 && y >= orig_rect.y0 && y < orig_rect.y1;
             if !inside {
-                // Expanded border: generate here (alpha = 0 in OpenAI mask, alpha = 1.0 in output layer).
                 mask_rgba.extend_from_slice(&[0, 0, 0, 0]);
                 mask_alpha.push(1.0);
                 continue;
             }
-            // Distance inside the original canvas from any expanded edge.
             let mut min_dist = i32::MAX;
             if orig_rect.x0 > 0 {
                 min_dist = min_dist.min(x - orig_rect.x0);
@@ -329,13 +477,7 @@ pub fn prepare_generative_expand(s: &Session, p: &Value) -> Result<PreparedGener
     let bad = |msg: String| EngineError::BadParams { cmd: GENERATIVE_EXPAND.into(), msg };
     let st = s.active().ok_or(EngineError::NoDocument)?;
     mode_supported(st.doc.mode).map_err(EngineError::Other)?;
-
-    let cfg = chatgpt::config();
-    if !cfg.is_logged_in() {
-        return Err(EngineError::Other(
-            "ChatGPT AI plug-in is not signed in. Open Filter › Plug-ins › ChatGPT AI Settings… to enter your OpenAI API key.".into(),
-        ));
-    }
+    let provider = resolve_provider(GENERATIVE_EXPAND, p)?;
 
     let (x, y, new_w, new_h) = resolve_expand_rect(&st.doc, p)?;
     let doc_w = st.doc.size.width as i32;
@@ -347,7 +489,6 @@ pub fn prepare_generative_expand(s: &Session, p: &Value) -> Result<PreparedGener
 
     let user_prompt = p.get("prompt").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let api_prompt = if user_prompt.is_empty() { chatgpt::DEFAULT_EXPAND_PROMPT.to_string() } else { user_prompt.clone() };
-    let (model, quality, variations) = resolve_overrides(&cfg, p);
 
     let flat = photocraft_compose::flatten(&st.doc);
     let mut img_rgba = vec![0u8; (new_w as usize) * (new_h as usize) * 4];
@@ -369,9 +510,11 @@ pub fn prepare_generative_expand(s: &Session, p: &Value) -> Result<PreparedGener
     let (mask_rgba, mask_alpha) = expand_masks(new_w, new_h, orig_in_new);
     let (api_w, api_h, api_img) = downscale_if_needed(new_w, new_h, img_rgba);
     let (_, _, api_mask) = downscale_if_needed(new_w, new_h, mask_rgba);
-    let image_png = chatgpt::encode_rgba_png(api_w, api_h, &api_img).map_err(EngineError::Other)?;
-    let mask_png = chatgpt::encode_rgba_png(api_w, api_h, &api_mask).map_err(EngineError::Other)?;
-    let size = chatgpt::pick_api_size(api_w, api_h, &model).to_string();
+    let backend = build_backend(
+        provider,
+        p,
+        ApiInputs { width: api_w, height: api_h, image_rgba: &api_img, mask_rgba: &api_mask, prompt: api_prompt, is_expand: true },
+    )?;
 
     let delete_cropped = p.get("deleteCroppedPixels").and_then(Value::as_bool).unwrap_or(false);
     let crop_params = json!({
@@ -390,15 +533,17 @@ pub fn prepare_generative_expand(s: &Session, p: &Value) -> Result<PreparedGener
         target_rect: Rect::new(0, 0, new_w as i32, new_h as i32),
         mask_alpha,
         format: st.doc.pixel_format(),
-        request: EditRequest { image_png, mask_png, prompt: api_prompt, model, quality, variations, size },
-        config: cfg,
+        backend,
     })
 }
 
-/// Runs the prepared OpenAI image edit call and builds ready-to-land PhotoCraft [`Surface`]s.
-/// Safe to execute on a background worker thread.
+/// Runs the prepared OpenAI or Gemini image edit call and builds ready-to-land PhotoCraft
+/// [`Surface`]s. Safe to execute on a background worker thread.
 pub fn run_prepared_job(job: &PreparedGenerativeJob) -> std::result::Result<Vec<Surface>, String> {
-    let decoded = chatgpt::edit_images(&job.config, &job.request)?;
+    let decoded = match &job.backend {
+        PreparedBackend::ChatGpt { config, request } => chatgpt::edit_images(config, request)?,
+        PreparedBackend::Gemini { config, request } => gemini::edit_images(config, request)?,
+    };
     let surfaces = decoded
         .iter()
         .map(|img| chatgpt::build_variation_surface(img, job.target_rect, &job.mask_alpha, job.format))
@@ -410,7 +555,7 @@ pub fn run_prepared_job(job: &PreparedGenerativeJob) -> std::result::Result<Vec<
 /// first when `job.kind` is [`GenerativeJobKind::Expand`]).
 pub fn apply_generative_result(s: &mut Session, job: &PreparedGenerativeJob, variations: Vec<Surface>) -> Result<Value> {
     if variations.is_empty() {
-        return Err(EngineError::Other("OpenAI returned no generated variations".into()));
+        return Err(EngineError::Other(format!("{} returned no generated variations", job.provider().label())));
     }
     if let GenerativeJobKind::Expand { crop_params } = &job.kind {
         s.execute("image.crop", crop_params.clone())?;
@@ -438,7 +583,8 @@ pub fn apply_generative_result(s: &mut Session, job: &PreparedGenerativeJob, var
         "layer": layer_id.0,
         "variations": count,
         "prompt": job.prompt,
-        "model": job.request.model,
+        "model": job.model(),
+        "provider": job.provider().id(),
     }))
 }
 
@@ -501,6 +647,49 @@ fn run_chatgpt_settings(_s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+fn run_gemini_settings(_s: &mut Session, p: &Value) -> Result<Value> {
+    let persist = p.get("persist").and_then(Value::as_bool).unwrap_or(true);
+    let mut cfg = gemini::config();
+    let mut changed = false;
+
+    if p.get("logout").and_then(Value::as_bool) == Some(true) {
+        cfg = gemini::logout(persist).map_err(EngineError::Other)?;
+        return Ok(cfg.public_json());
+    }
+    if let Some(key) = p.get("apiKey").and_then(Value::as_str) {
+        cfg.api_key = key.to_string();
+        changed = true;
+    }
+    if let Some(url) = p.get("baseUrl").and_then(Value::as_str) {
+        cfg.base_url = url.to_string();
+        changed = true;
+    }
+    if let Some(model) = p.get("model").and_then(Value::as_str) {
+        cfg.model = model.to_string();
+        changed = true;
+    }
+    if let Some(size) = p.get("imageSize").and_then(Value::as_str) {
+        cfg.image_size = size.to_string();
+        changed = true;
+    }
+    if let Some(n) = p.get("variations").and_then(Value::as_u64) {
+        cfg.variations = (n as u8).clamp(chatgpt::MIN_VARIATIONS, chatgpt::MAX_VARIATIONS);
+        changed = true;
+    }
+    if changed {
+        cfg = gemini::set_config(cfg, persist).map_err(EngineError::Other)?;
+    }
+
+    let mut reply = cfg.public_json();
+    if p.get("test").and_then(Value::as_bool) == Some(true) {
+        let status = gemini::test_connection(&cfg).map_err(EngineError::Other)?;
+        if let Some(obj) = reply.as_object_mut() {
+            obj.insert("connection".into(), serde_json::to_value(status).unwrap_or(Value::Null));
+        }
+    }
+    Ok(reply)
+}
+
 fn select_variation(s: &mut Session, p: &Value) -> Result<Value> {
     let bad = |msg: String| EngineError::BadParams { cmd: SELECT_VARIATION.into(), msg };
     let layer = generative_target(s, p)?.ok_or_else(|| bad("select a generative layer first".into()))?;
@@ -524,7 +713,7 @@ fn select_variation(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"layer": layer.0, "index": index}))
 }
 
-/// The generative layer and ChatGPT / OpenAI AI commands.
+/// The generative layer and built-in ChatGPT / Google Gemini AI commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -532,7 +721,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "AI Fill…",
             menu: &["Edit"],
             shortcut: None,
-            params: r#"{"prompt":str?,"variations":1..4?,"model":str?,"quality":str?} fills the active selection with OpenAI's Images API and adds a generative layer."#,
+            params: r#"{"prompt":str?,"provider":"chatgpt"|"gemini"?,"variations":1..4?,"model":str?,"quality":str?,"imageSize":str?} fills the active selection with ChatGPT or Google Gemini and adds a generative layer."#,
             enabled: fill_enabled,
             run: run_generative_fill,
             journal: true,
@@ -542,7 +731,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Generative Expand…",
             menu: &["Edit"],
             shortcut: None,
-            params: r#"{"x":int?,"y":int?,"width":uint?,"height":uint?,"left":uint?,"top":uint?,"right":uint?,"bottom":uint?,"prompt":str?,"variations":1..4?,"model":str?,"quality":str?,"deleteCroppedPixels":bool?} expands the canvas and fills the new borders with OpenAI's Images API."#,
+            params: r#"{"x":int?,"y":int?,"width":uint?,"height":uint?,"left":uint?,"top":uint?,"right":uint?,"bottom":uint?,"prompt":str?,"provider":"chatgpt"|"gemini"?,"variations":1..4?,"model":str?,"quality":str?,"imageSize":str?,"deleteCroppedPixels":bool?} expands the canvas and fills the new borders with ChatGPT or Google Gemini."#,
             enabled: expand_enabled,
             run: run_generative_expand,
             journal: true,
@@ -567,6 +756,16 @@ pub fn specs() -> Vec<CommandSpec> {
             run: run_chatgpt_settings,
             journal: false,
         },
+        CommandSpec {
+            id: GEMINI_SETTINGS,
+            label: "Gemini AI Settings…",
+            menu: &["Filter", "Plug-ins"],
+            shortcut: None,
+            params: r#"{"apiKey":str?,"baseUrl":str?,"model":str?,"imageSize":str?,"variations":1..4?,"logout":bool?,"test":bool?,"persist":bool?} configures the built-in Google Gemini image plug-in."#,
+            enabled: always_enabled,
+            run: run_gemini_settings,
+            journal: false,
+        },
     ]
 }
 
@@ -587,55 +786,78 @@ mod tests {
         chatgpt::encode_rgba_png(w, h, &buf).unwrap()
     }
 
-    fn spawn_edit_mock(colors: &[[u8; 4]]) -> String {
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let data: Vec<Value> = colors.iter().map(|c| json!({"b64_json": b64.encode(solid_png(16, 16, *c))})).collect();
-        let body = json!({"data": data}).to_string();
+    fn spawn_http_mock(responses: Vec<String>, suffix: &'static str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-            let mut req_buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let mut content_length: Option<usize> = None;
-            let mut header_end: Option<usize> = None;
-            loop {
-                let n = stream.read(&mut tmp).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                req_buf.extend_from_slice(&tmp[..n]);
-                if header_end.is_none()
-                    && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
-                {
-                    header_end = Some(pos + 4);
-                    let headers = String::from_utf8_lossy(&req_buf[..pos]);
-                    for line in headers.lines() {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("content-length")
-                        {
-                            content_length = v.trim().parse::<usize>().ok();
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_length: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse::<usize>().ok();
+                            }
                         }
                     }
+                    if let Some(end) = header_end
+                        && req_buf.len() >= end + content_length.unwrap_or(0)
+                    {
+                        break;
+                    }
                 }
-                if let Some(end) = header_end
-                    && req_buf.len() >= end + content_length.unwrap_or(0)
-                {
-                    break;
-                }
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(response.as_bytes());
             }
-            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            let _ = stream.write_all(response.as_bytes());
         });
-        format!("http://{addr}/v1")
+        format!("http://{addr}/{suffix}")
+    }
+
+    fn spawn_openai_edit_mock(colors: &[[u8; 4]]) -> String {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let data: Vec<Value> = colors.iter().map(|c| json!({"b64_json": b64.encode(solid_png(16, 16, *c))})).collect();
+        spawn_http_mock(vec![json!({"data": data}).to_string()], "v1")
+    }
+
+    fn spawn_gemini_edit_mock(colors: &[[u8; 4]]) -> String {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let responses: Vec<String> = colors
+            .iter()
+            .map(|c| {
+                json!({
+                    "candidates": [{
+                        "content": {
+                            "parts": [{"inlineData": {"mimeType": "image/png", "data": b64.encode(solid_png(16, 16, *c))}}]
+                        }
+                    }]
+                })
+                .to_string()
+            })
+            .collect();
+        spawn_http_mock(responses, "v1beta")
     }
 
     #[test]
     fn generative_fill_creates_generative_layer_with_variations() {
         let _guard = CFG_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = chatgpt::config();
-        let base_url = spawn_edit_mock(&[[255, 0, 0, 255], [0, 255, 0, 255]]);
+        let base_url = spawn_openai_edit_mock(&[[255, 0, 0, 255], [0, 255, 0, 255]]);
         chatgpt::set_config(ChatGptConfig { api_key: "sk-test-fill-1234".into(), base_url, variations: 2, ..ChatGptConfig::default() }, false).unwrap();
 
         let mut s = crate::session();
@@ -644,8 +866,9 @@ mod tests {
         s.execute("select.rect", json!({"x": 8, "y": 8, "width": 16, "height": 16})).unwrap();
         assert!(fill_enabled(&s).is_ok());
 
-        let r = s.execute(GENERATIVE_FILL, json!({"prompt": "red cube", "variations": 2})).unwrap();
+        let r = s.execute(GENERATIVE_FILL, json!({"provider": "chatgpt", "prompt": "red cube", "variations": 2})).unwrap();
         assert_eq!(r["variations"], 2);
+        assert_eq!(r["provider"], "chatgpt");
         let layer_id = LayerId(r["layer"].as_u64().unwrap());
         let doc = &s.active().unwrap().doc;
         assert!(doc.selection.is_none(), "selection cleared after landing generative fill");
@@ -654,11 +877,9 @@ mod tests {
         let g = layer.generative.as_ref().expect("generative layer data attached");
         assert_eq!(g.prompt, "red cube");
         assert_eq!(g.variations.len(), 2);
-        // Inside selection is red (variation 0), outside selection is transparent.
         assert!(layer.surface().unwrap().rgba(16, 16)[0] > 0.9);
         assert!(layer.surface().unwrap().rgba(1, 1)[3] < 0.01);
 
-        // Switching to variation 1 updates pixels to green.
         s.execute(SELECT_VARIATION, json!({"index": 1})).unwrap();
         let shown = s.active().unwrap().doc.layer(layer_id).unwrap().surface().unwrap();
         assert!(shown.rgba(16, 16)[1] > 0.9);
@@ -670,22 +891,48 @@ mod tests {
     fn generative_expand_enlarges_canvas_and_fills_borders() {
         let _guard = CFG_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = chatgpt::config();
-        let base_url = spawn_edit_mock(&[[0, 0, 255, 255]]);
+        let base_url = spawn_openai_edit_mock(&[[0, 0, 255, 255]]);
         chatgpt::set_config(ChatGptConfig { api_key: "sk-test-expand-1234".into(), base_url, variations: 1, ..ChatGptConfig::default() }, false).unwrap();
 
         let mut s = crate::session();
         s.execute("file.new", json!({"width": 20, "height": 20, "background": "#ff0000"})).unwrap();
-        let r = s.execute(GENERATIVE_EXPAND, json!({"left": 10, "right": 10, "top": 5, "bottom": 5, "prompt": "blue sky"})).unwrap();
+        let r = s.execute(GENERATIVE_EXPAND, json!({"provider": "chatgpt", "left": 10, "right": 10, "top": 5, "bottom": 5, "prompt": "blue sky"})).unwrap();
         assert_eq!(r["variations"], 1);
         let st = s.active().unwrap();
         assert_eq!((st.doc.size.width, st.doc.size.height), (40, 30));
         let layer_id = LayerId(r["layer"].as_u64().unwrap());
         let layer = st.doc.layer(layer_id).unwrap();
         assert!(layer.generative.is_some());
-        // Expanded left border has blue generated pixels; center of original canvas stays transparent on the expand layer.
         assert!(layer.surface().unwrap().rgba(2, 15)[2] > 0.9);
         assert!(layer.surface().unwrap().rgba(20, 15)[3] < 0.01);
 
         let _ = chatgpt::set_config(prev, false);
+    }
+
+    #[test]
+    fn gemini_provider_supports_fill_and_expand() {
+        let _guard = CFG_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = gemini::config();
+        let fill_url = spawn_gemini_edit_mock(&[[0, 255, 0, 255], [255, 255, 0, 255]]);
+        gemini::set_config(GeminiConfig { api_key: "AIzaTestGemini12345".into(), base_url: fill_url, variations: 2, ..GeminiConfig::default() }, false).unwrap();
+
+        let mut s = crate::session();
+        s.execute("file.new", json!({"width": 32, "height": 32, "background": "#ffffff"})).unwrap();
+        s.execute("select.rect", json!({"x": 8, "y": 8, "width": 16, "height": 16})).unwrap();
+        let r = s.execute(GENERATIVE_FILL, json!({"provider": "gemini", "prompt": "green forest", "variations": 2})).unwrap();
+        assert_eq!(r["provider"], "gemini");
+        assert_eq!(r["variations"], 2);
+        let layer_id = LayerId(r["layer"].as_u64().unwrap());
+        assert!(s.active().unwrap().doc.layer(layer_id).unwrap().surface().unwrap().rgba(16, 16)[1] > 0.9);
+
+        let expand_url = spawn_gemini_edit_mock(&[[255, 0, 255, 255]]);
+        gemini::set_config(GeminiConfig { api_key: "AIzaTestGemini12345".into(), base_url: expand_url, variations: 1, ..GeminiConfig::default() }, false).unwrap();
+        let r = s.execute(GENERATIVE_EXPAND, json!({"provider": "gemini", "left": 8, "right": 8, "prompt": "magenta sunset"})).unwrap();
+        assert_eq!(r["provider"], "gemini");
+        assert_eq!(s.active().unwrap().doc.size.width, 48);
+        let expand_id = LayerId(r["layer"].as_u64().unwrap());
+        assert!(s.active().unwrap().doc.layer(expand_id).unwrap().surface().unwrap().rgba(2, 16)[0] > 0.9);
+
+        let _ = gemini::set_config(prev, false);
     }
 }

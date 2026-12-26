@@ -1,10 +1,13 @@
-//! Built-in ChatGPT / OpenAI AI plug-in UI:
+//! Built-in ChatGPT (OpenAI) & Google Gemini AI plug-in UI:
 //!
-//! - **ChatGPT AI Settings…** (`plugin.chatgpt.settings`): API key login/logout, model & quality
-//!   selection, variation count, optional custom Base URL / Organization, and live connection test.
-//! - **Generative Fill** (`edit.generativeFill`): prompt modal for the active selection.
-//! - **Generative Expand** (`edit.generativeExpand`): prompt modal for expanding the canvas from the
-//!   Crop tool's Contextual Task Bar or the Edit menu.
+//! - **ChatGPT AI Settings…** (`plugin.chatgpt.settings`): OpenAI API key login/logout, model &
+//!   quality selection, variation count, custom Base URL / Organization, and live connection test.
+//! - **Gemini AI Settings…** (`plugin.gemini.settings`): Google Gemini API key login/logout, model
+//!   & resolution (`1K`/`2K`/`4K`) selection, variation count, custom Base URL, and connection test.
+//! - **Generative Fill** (`edit.generativeFill`): prompt modal for the active selection with a
+//!   ChatGPT / Gemini provider switcher.
+//! - **Generative Expand** (`edit.generativeExpand`): prompt modal for expanding the canvas from
+//!   the Crop tool's Contextual Task Bar or the Edit menu with a ChatGPT / Gemini provider switcher.
 //!
 //! Network calls run on a background worker thread on native builds so the canvas stays responsive,
 //! and land their variations as a non-destructive Generative Layer once finished.
@@ -12,7 +15,8 @@
 use serde_json::{Value, json};
 
 use photocraft_engine::chatgpt::{self, ChatGptConfig, ConnectionStatus};
-use photocraft_engine::generative_cmds::{self, PreparedGenerativeJob};
+use photocraft_engine::gemini::{self, GeminiConfig};
+use photocraft_engine::generative_cmds::{self, AiProvider, PreparedGenerativeJob};
 
 use crate::PhotocraftApp;
 
@@ -27,9 +31,11 @@ pub(crate) enum PromptKind {
 #[derive(Clone, Debug)]
 pub(crate) struct PromptDialog {
     pub kind: PromptKind,
+    pub provider: AiProvider,
     pub prompt: String,
     pub variations: u8,
     pub quality: String,
+    pub image_size: String,
     pub error: Option<String>,
 }
 
@@ -39,7 +45,7 @@ struct PendingJob {
     rx: std::sync::mpsc::Receiver<Result<Vec<photocraft_raster::Surface>, String>>,
 }
 
-/// UI state and background workers owned by [`PhotocraftApp`] for the ChatGPT plug-in.
+/// UI state and background workers owned by [`PhotocraftApp`] for built-in AI plug-ins.
 pub(crate) struct State {
     pub(crate) settings_open: bool,
     api_key_input: String,
@@ -52,6 +58,18 @@ pub(crate) struct State {
     settings_status: Option<(bool, String)>,
     #[cfg(not(target_arch = "wasm32"))]
     test_rx: Option<std::sync::mpsc::Receiver<Result<ConnectionStatus, String>>>,
+
+    pub(crate) gemini_settings_open: bool,
+    gemini_api_key_input: String,
+    show_gemini_key: bool,
+    gemini_base_url_input: String,
+    gemini_model_input: String,
+    gemini_size_input: String,
+    gemini_variations_input: u8,
+    gemini_status: Option<(bool, String)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    gemini_test_rx: Option<std::sync::mpsc::Receiver<Result<ConnectionStatus, String>>>,
+
     pub(crate) prompt_dialog: Option<PromptDialog>,
     #[cfg(not(target_arch = "wasm32"))]
     pending_job: Option<PendingJob>,
@@ -60,6 +78,7 @@ pub(crate) struct State {
 impl Default for State {
     fn default() -> Self {
         let cfg = chatgpt::config();
+        let gcfg = gemini::config();
         Self {
             settings_open: false,
             api_key_input: cfg.api_key,
@@ -72,6 +91,18 @@ impl Default for State {
             settings_status: None,
             #[cfg(not(target_arch = "wasm32"))]
             test_rx: None,
+
+            gemini_settings_open: false,
+            gemini_api_key_input: gcfg.api_key,
+            show_gemini_key: false,
+            gemini_base_url_input: gcfg.base_url,
+            gemini_model_input: gcfg.model,
+            gemini_size_input: gcfg.image_size,
+            gemini_variations_input: gcfg.variations,
+            gemini_status: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            gemini_test_rx: None,
+
             prompt_dialog: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_job: None,
@@ -79,9 +110,9 @@ impl Default for State {
     }
 }
 
-/// Whether either ChatGPT modal dialog is currently open.
+/// Whether any ChatGPT / Gemini modal dialog is currently open.
 pub(crate) fn dialog_open(app: &PhotocraftApp) -> bool {
-    app.chatgpt.settings_open || app.chatgpt.prompt_dialog.is_some()
+    app.chatgpt.settings_open || app.chatgpt.gemini_settings_open || app.chatgpt.prompt_dialog.is_some()
 }
 
 /// Opens the ChatGPT AI Settings / Login dialog populated with the current configuration.
@@ -99,22 +130,48 @@ pub(crate) fn open_settings(app: &mut PhotocraftApp) -> Value {
     json!({"dialog": "chatgpt.settings"})
 }
 
+/// Opens the Google Gemini AI Settings / Login dialog populated with the current configuration.
+pub(crate) fn open_gemini_settings(app: &mut PhotocraftApp) -> Value {
+    let cfg = gemini::config();
+    app.chatgpt.gemini_api_key_input = cfg.api_key;
+    app.chatgpt.show_gemini_key = false;
+    app.chatgpt.gemini_base_url_input = cfg.base_url;
+    app.chatgpt.gemini_model_input = cfg.model;
+    app.chatgpt.gemini_size_input = cfg.image_size;
+    app.chatgpt.gemini_variations_input = cfg.variations;
+    app.chatgpt.gemini_status = None;
+    app.chatgpt.gemini_settings_open = true;
+    json!({"dialog": "gemini.settings"})
+}
+
+fn new_prompt_dialog(kind: PromptKind) -> PromptDialog {
+    let provider = AiProvider::default_active();
+    let cfg = chatgpt::config();
+    let gcfg = gemini::config();
+    let variations = match provider {
+        AiProvider::ChatGpt => cfg.variations,
+        AiProvider::Gemini => gcfg.variations,
+    };
+    PromptDialog {
+        kind,
+        provider,
+        prompt: String::new(),
+        variations,
+        quality: cfg.quality,
+        image_size: gcfg.image_size,
+        error: None,
+    }
+}
+
 /// Opens the Generative Fill dialog for the active selection.
 pub(crate) fn open_fill_dialog(app: &mut PhotocraftApp) -> Result<Value, String> {
     generative_cmds::fill_enabled(&app.session)?;
-    let cfg = chatgpt::config();
-    app.chatgpt.prompt_dialog = Some(PromptDialog {
-        kind: PromptKind::Fill,
-        prompt: String::new(),
-        variations: cfg.variations,
-        quality: cfg.quality,
-        error: None,
-    });
+    app.chatgpt.prompt_dialog = Some(new_prompt_dialog(PromptKind::Fill));
     Ok(json!({"dialog": "chatgpt.generativeFill"}))
 }
 
-/// Opens the Generative Expand dialog using the Crop tool's current frame (or a default 15%
-/// outward expansion when the crop frame does not yet extend beyond the canvas).
+/// Opens the Generative Expand dialog using the Crop tool's current frame (or a default outward
+/// expansion when the crop frame does not yet extend beyond the canvas).
 pub(crate) fn open_expand_from_crop(app: &mut PhotocraftApp) -> Result<Value, String> {
     generative_cmds::expand_enabled(&app.session)?;
     let st = app.session.active().ok_or_else(|| "no document open".to_string())?;
@@ -141,14 +198,7 @@ pub(crate) fn open_expand_from_crop(app: &mut PhotocraftApp) -> Result<Value, St
         (-pad_x, -pad_y, doc_w.saturating_add((pad_x * 2) as u32), doc_h.saturating_add((pad_y * 2) as u32), false)
     };
 
-    let cfg = chatgpt::config();
-    app.chatgpt.prompt_dialog = Some(PromptDialog {
-        kind: PromptKind::Expand { x, y, width, height, delete_cropped, from_crop },
-        prompt: String::new(),
-        variations: cfg.variations,
-        quality: cfg.quality,
-        error: None,
-    });
+    app.chatgpt.prompt_dialog = Some(new_prompt_dialog(PromptKind::Expand { x, y, width, height, delete_cropped, from_crop }));
     Ok(json!({"dialog": "chatgpt.generativeExpand"}))
 }
 
@@ -156,7 +206,8 @@ pub(crate) fn open_expand_from_crop(app: &mut PhotocraftApp) -> Result<Value, St
 pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        poll_connection_test(app, ctx);
+        poll_test_rx(&mut app.chatgpt.test_rx, &mut app.chatgpt.settings_status, ctx);
+        poll_test_rx(&mut app.chatgpt.gemini_test_rx, &mut app.chatgpt.gemini_status, ctx);
         poll_pending_job(app, ctx);
     }
     #[cfg(target_arch = "wasm32")]
@@ -166,25 +217,29 @@ pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn poll_connection_test(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    let Some(rx) = app.chatgpt.test_rx.as_ref() else { return };
+fn poll_test_rx(
+    slot: &mut Option<std::sync::mpsc::Receiver<Result<ConnectionStatus, String>>>,
+    status_slot: &mut Option<(bool, String)>,
+    ctx: &egui::Context,
+) {
+    let Some(rx) = slot.as_ref() else { return };
     match rx.try_recv() {
         Ok(Ok(status)) => {
-            app.chatgpt.settings_status = Some((true, status.message));
-            app.chatgpt.test_rx = None;
+            *status_slot = Some((true, status.message));
+            *slot = None;
             ctx.request_repaint();
         }
         Ok(Err(err)) => {
-            app.chatgpt.settings_status = Some((false, err));
-            app.chatgpt.test_rx = None;
+            *status_slot = Some((false, err));
+            *slot = None;
             ctx.request_repaint();
         }
         Err(std::sync::mpsc::TryRecvError::Empty) => {
             ctx.request_repaint();
         }
         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-            app.chatgpt.settings_status = Some((false, "Connection test ended unexpectedly.".into()));
-            app.chatgpt.test_rx = None;
+            *status_slot = Some((false, "Connection test ended unexpectedly.".into()));
+            *slot = None;
         }
     }
 }
@@ -199,11 +254,12 @@ fn poll_pending_job(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 ctx.request_repaint();
                 return;
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("ChatGPT generation worker stopped unexpectedly.".into())),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("AI generation worker stopped unexpectedly.".into())),
         },
     };
     let Some(outcome) = finished else { return };
     let Some(pending) = app.chatgpt.pending_job.take() else { return };
+    let provider_name = pending.job.provider().label();
     match outcome {
         Ok(variations) => {
             let is_expand = matches!(pending.job.kind, generative_cmds::GenerativeJobKind::Expand { .. });
@@ -220,7 +276,7 @@ fn poll_pending_job(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     }
                     let count = val.get("variations").and_then(Value::as_u64).unwrap_or(1);
                     let label = if is_expand { "Generative Expand" } else { "Generative Fill" };
-                    app.ui.status = format!("{label} complete ({count} variations).");
+                    app.ui.status = format!("{label} complete with {provider_name} ({count} variations).");
                     app.ui.status_error = false;
                 }
                 Err(err) => {
@@ -235,9 +291,10 @@ fn poll_pending_job(app: &mut PhotocraftApp, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// Draws open ChatGPT dialogs and the non-blocking generation progress pill.
+/// Draws open ChatGPT / Gemini dialogs and the non-blocking generation progress pill.
 pub(crate) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
     show_settings_dialog(app, ctx);
+    show_gemini_settings_dialog(app, ctx);
     show_prompt_dialog(app, ctx);
     show_busy_banner(app, ctx);
 }
@@ -250,6 +307,17 @@ fn draft_config(state: &State) -> ChatGptConfig {
         quality: state.quality_input.clone(),
         variations: state.variations_input,
         organization: state.org_input.clone(),
+    }
+    .sanitized()
+}
+
+fn draft_gemini_config(state: &State) -> GeminiConfig {
+    GeminiConfig {
+        api_key: state.gemini_api_key_input.clone(),
+        base_url: state.gemini_base_url_input.clone(),
+        model: state.gemini_model_input.clone(),
+        image_size: state.gemini_size_input.clone(),
+        variations: state.gemini_variations_input,
     }
     .sanitized()
 }
@@ -268,6 +336,30 @@ fn start_connection_test(app: &mut PhotocraftApp, cfg: ChatGptConfig) {
     {
         app.chatgpt.settings_status = Some((false, chatgpt::test_connection(&cfg).err().unwrap_or_default()));
     }
+}
+
+fn start_gemini_connection_test(app: &mut PhotocraftApp, cfg: GeminiConfig) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.chatgpt.gemini_status = Some((true, tl!("Testing Google Gemini API connection…").to_string()));
+        app.chatgpt.gemini_test_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(gemini::test_connection(&cfg));
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        app.chatgpt.gemini_status = Some((false, gemini::test_connection(&cfg).err().unwrap_or_default()));
+    }
+}
+
+enum SettingsAction {
+    None,
+    Save,
+    Test,
+    Logout,
+    Cancel,
 }
 
 fn show_settings_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -303,7 +395,7 @@ fn show_settings_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
             match chatgpt::set_config(cfg, true) {
                 Ok(saved) => {
                     app.ui.status = if saved.is_logged_in() {
-                        format!("ChatGPT AI plug-in saved ({}, model {}).", saved.effective_api_key().as_deref().map_or("—", |k| if k.is_empty() { "—" } else { "connected" }), saved.model)
+                        format!("ChatGPT AI plug-in saved (connected, model {}).", saved.model)
                     } else {
                         "ChatGPT AI plug-in settings saved (not signed in).".into()
                     };
@@ -331,18 +423,70 @@ fn show_settings_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-enum SettingsAction {
-    None,
-    Save,
-    Test,
-    Logout,
-    Cancel,
+fn show_gemini_settings_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if !app.chatgpt.gemini_settings_open {
+        return;
+    }
+    let mut keep_open = true;
+    let mut action = SettingsAction::None;
+
+    egui::Window::new(tl!("Gemini AI Settings"))
+        .id(egui::Id::unique("photocraft-gemini-settings"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .default_width(460.0)
+        .open(&mut keep_open)
+        .show(ctx, |ui| {
+            action = render_gemini_settings_body(ui, &mut app.chatgpt);
+        });
+
+    if !keep_open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.chatgpt.gemini_settings_open = false;
+        return;
+    }
+
+    match action {
+        SettingsAction::None => {}
+        SettingsAction::Cancel => {
+            app.chatgpt.gemini_settings_open = false;
+        }
+        SettingsAction::Save => {
+            let cfg = draft_gemini_config(&app.chatgpt);
+            match gemini::set_config(cfg, true) {
+                Ok(saved) => {
+                    app.ui.status = if saved.is_logged_in() {
+                        format!("Gemini AI plug-in saved (connected, model {}).", saved.model)
+                    } else {
+                        "Gemini AI plug-in settings saved (not signed in).".into()
+                    };
+                    app.ui.status_error = false;
+                    app.chatgpt.gemini_settings_open = false;
+                }
+                Err(err) => {
+                    app.chatgpt.gemini_status = Some((false, err));
+                }
+            }
+        }
+        SettingsAction::Test => {
+            let cfg = draft_gemini_config(&app.chatgpt);
+            start_gemini_connection_test(app, cfg);
+        }
+        SettingsAction::Logout => match gemini::logout(true) {
+            Ok(_) => {
+                app.chatgpt.gemini_api_key_input.clear();
+                app.chatgpt.gemini_status = Some((true, tl!("Signed out. Saved Gemini API key cleared.").to_string()));
+            }
+            Err(err) => {
+                app.chatgpt.gemini_status = Some((false, err));
+            }
+        },
+    }
 }
 
 fn render_settings_body(ui: &mut egui::Ui, state: &mut State) -> SettingsAction {
-    let mut action = SettingsAction::None;
     let current = chatgpt::config();
-    let testing = is_testing(state);
+    let testing = is_testing_chatgpt(state);
 
     ui.horizontal(|ui| {
         ui.label(tl!("Status:"));
@@ -386,7 +530,58 @@ fn render_settings_body(ui: &mut egui::Ui, state: &mut State) -> SettingsAction 
         });
     });
 
-    if let Some((ok, msg)) = &state.settings_status {
+    render_status_and_footer(ui, &state.settings_status, testing, current.is_logged_in() && !current.using_env_key())
+}
+
+fn render_gemini_settings_body(ui: &mut egui::Ui, state: &mut State) -> SettingsAction {
+    let current = gemini::config();
+    let testing = is_testing_gemini(state);
+
+    ui.horizontal(|ui| {
+        ui.label(tl!("Status:"));
+        if let Some(key) = current.effective_api_key() {
+            let masked = chatgpt::mask_api_key(&key);
+            let source = if current.using_env_key() { " (GEMINI_API_KEY)" } else { "" };
+            ui.colored_label(egui::Color32::from_rgb(76, 175, 80), format!("Signed in ({masked}){source}"));
+        } else {
+            ui.colored_label(egui::Color32::from_rgb(230, 162, 60), tl!("Not signed in"));
+        }
+    });
+    ui.add_space(6.0);
+
+    ui.label(tl!("Google Gemini API Key (Google AI Studio Images API for Generative Fill & Expand):"));
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.gemini_api_key_input)
+                .password(!state.show_gemini_key)
+                .desired_width(350.0)
+                .hint_text("AIza..."),
+        );
+        let toggle_label = if state.show_gemini_key { tl!("Hide") } else { tl!("Show") };
+        if ui.button(toggle_label).clicked() {
+            state.show_gemini_key = !state.show_gemini_key;
+        }
+    });
+    ui.small(tl!("Stored privately in your OS config folder (0600 permissions on Unix). Create a key at aistudio.google.com/apikey."));
+    ui.add_space(8.0);
+
+    render_gemini_model_controls(ui, &mut state.gemini_model_input, &mut state.gemini_size_input, &mut state.gemini_variations_input);
+    ui.add_space(6.0);
+
+    egui::CollapsingHeader::new(tl!("Advanced (Base URL)")).default_open(false).show(ui, |ui| {
+        egui::Grid::new("gemini-advanced-grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            ui.label(tl!("Base URL:"));
+            ui.add(egui::TextEdit::singleline(&mut state.gemini_base_url_input).desired_width(300.0).hint_text(gemini::DEFAULT_BASE_URL));
+            ui.end_row();
+        });
+    });
+
+    render_status_and_footer(ui, &state.gemini_status, testing, current.is_logged_in() && !current.using_env_key())
+}
+
+fn render_status_and_footer(ui: &mut egui::Ui, status: &Option<(bool, String)>, testing: bool, can_logout: bool) -> SettingsAction {
+    let mut action = SettingsAction::None;
+    if let Some((ok, msg)) = status {
         ui.add_space(6.0);
         let color = if *ok { egui::Color32::from_rgb(76, 175, 80) } else { egui::Color32::from_rgb(229, 83, 75) };
         ui.colored_label(color, msg);
@@ -399,7 +594,7 @@ fn render_settings_body(ui: &mut egui::Ui, state: &mut State) -> SettingsAction 
         if ui.add_enabled(!testing, egui::Button::new(tl!("Test Connection"))).clicked() {
             action = SettingsAction::Test;
         }
-        if current.is_logged_in() && !current.using_env_key() && ui.button(tl!("Sign Out")).clicked() {
+        if can_logout && ui.button(tl!("Sign Out")).clicked() {
             action = SettingsAction::Logout;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -442,10 +637,53 @@ fn render_model_controls(ui: &mut egui::Ui, model: &mut String, quality: &mut St
     });
 }
 
-fn is_testing(state: &State) -> bool {
+fn render_gemini_model_controls(ui: &mut egui::Ui, model: &mut String, image_size: &mut String, variations: &mut u8) {
+    egui::Grid::new("gemini-model-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        ui.label(tl!("Model:"));
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                for &candidate in gemini::MODELS {
+                    ui.selectable_value(model, candidate.to_string(), candidate);
+                }
+            });
+            ui.add(egui::TextEdit::singleline(model).desired_width(300.0).hint_text(gemini::DEFAULT_MODEL));
+        });
+        ui.end_row();
+
+        ui.label(tl!("Resolution:"));
+        ui.horizontal_wrapped(|ui| {
+            for &candidate in gemini::IMAGE_SIZES {
+                ui.selectable_value(image_size, candidate.to_string(), candidate);
+            }
+        });
+        ui.end_row();
+
+        ui.label(tl!("Variations:"));
+        ui.horizontal(|ui| {
+            for n in chatgpt::MIN_VARIATIONS..=chatgpt::MAX_VARIATIONS {
+                ui.selectable_value(variations, n, n.to_string());
+            }
+        });
+        ui.end_row();
+    });
+}
+
+fn is_testing_chatgpt(state: &State) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         state.test_rx.is_some()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = state;
+        false
+    }
+}
+
+fn is_testing_gemini(state: &State) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        state.gemini_test_rx.is_some()
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -469,18 +707,17 @@ fn is_generating(state: &State) -> bool {
 enum PromptAction {
     None,
     Submit,
-    OpenSettings,
+    OpenSettings(AiProvider),
     Cancel,
 }
 
 fn show_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let Some(dialog) = app.chatgpt.prompt_dialog.as_ref() else { return };
     let title = match dialog.kind {
-        PromptKind::Fill => tl!("Generative Fill (ChatGPT)"),
-        PromptKind::Expand { .. } => tl!("Generative Expand (ChatGPT)"),
+        PromptKind::Fill => tl!("Generative Fill (AI)"),
+        PromptKind::Expand { .. } => tl!("Generative Expand (AI)"),
     };
     let doc_size = app.session.active().map(|st| (st.doc.size.width, st.doc.size.height));
-    let logged_in = chatgpt::is_logged_in();
     let busy = is_generating(&app.chatgpt);
 
     let mut keep_open = true;
@@ -491,11 +728,11 @@ fn show_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .default_width(430.0)
+        .default_width(450.0)
         .open(&mut keep_open)
         .show(ctx, |ui| {
             if let Some(dialog) = app.chatgpt.prompt_dialog.as_mut() {
-                action = render_prompt_body(ui, dialog, doc_size, logged_in, busy);
+                action = render_prompt_body(ui, dialog, doc_size, busy);
             }
         });
 
@@ -509,8 +746,11 @@ fn show_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
         PromptAction::Cancel => {
             app.chatgpt.prompt_dialog = None;
         }
-        PromptAction::OpenSettings => {
+        PromptAction::OpenSettings(AiProvider::ChatGpt) => {
             open_settings(app);
+        }
+        PromptAction::OpenSettings(AiProvider::Gemini) => {
+            open_gemini_settings(app);
         }
         PromptAction::Submit => {
             submit_prompt_dialog(app, ctx);
@@ -518,66 +758,60 @@ fn show_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-fn render_prompt_body(ui: &mut egui::Ui, dialog: &mut PromptDialog, doc_size: Option<(u32, u32)>, logged_in: bool, busy: bool) -> PromptAction {
+fn render_prompt_body(ui: &mut egui::Ui, dialog: &mut PromptDialog, doc_size: Option<(u32, u32)>, busy: bool) -> PromptAction {
     let mut action = PromptAction::None;
 
+    ui.horizontal(|ui| {
+        ui.label(tl!("AI Provider:"));
+        ui.selectable_value(&mut dialog.provider, AiProvider::ChatGpt, tl!("ChatGPT (OpenAI)"));
+        ui.selectable_value(&mut dialog.provider, AiProvider::Gemini, tl!("Gemini (Google)"));
+    });
+    ui.add_space(6.0);
+
+    let logged_in = dialog.provider.is_logged_in();
     if !logged_in {
-        ui.colored_label(
-            egui::Color32::from_rgb(230, 162, 60),
-            tl!("Sign in with your OpenAI API key to use ChatGPT Generative Fill & Expand."),
-        );
+        let (warn, btn) = match dialog.provider {
+            AiProvider::ChatGpt => (tl!("Sign in with your OpenAI API key to use ChatGPT."), tl!("Open ChatGPT AI Settings…")),
+            AiProvider::Gemini => (tl!("Sign in with your Google Gemini API key to use Gemini."), tl!("Open Gemini AI Settings…")),
+        };
+        ui.colored_label(egui::Color32::from_rgb(230, 162, 60), warn);
         ui.add_space(4.0);
-        if ui.button(tl!("Open ChatGPT AI Settings…")).clicked() {
-            return PromptAction::OpenSettings;
+        if ui.button(btn).clicked() {
+            return PromptAction::OpenSettings(dialog.provider);
         }
         ui.add_space(8.0);
         ui.separator();
     }
 
-    if let PromptKind::Expand { x, y, width, height, from_crop, .. } = &mut dialog.kind {
-        let (dw, dh) = doc_size.unwrap_or((0, 0));
-        ui.label(format!("Canvas: {dw} × {dh} px  →  {width} × {height} px"));
-        if !*from_crop {
-            ui.small(tl!("Tip: drag the Crop frame outside the canvas edges to pick exact expansion bounds."));
-            let mut left = (-*x).max(0) as u32;
-            let mut top = (-*y).max(0) as u32;
-            let mut right = (*width as i64 - (dw as i64 - *x as i64)).max(0) as u32;
-            let mut bottom = (*height as i64 - (dh as i64 - *y as i64)).max(0) as u32;
-            ui.horizontal(|ui| {
-                ui.label(tl!("L:"));
-                ui.add(egui::DragValue::new(&mut left).range(0..=4096).suffix(" px"));
-                ui.label(tl!("R:"));
-                ui.add(egui::DragValue::new(&mut right).range(0..=4096).suffix(" px"));
-                ui.label(tl!("T:"));
-                ui.add(egui::DragValue::new(&mut top).range(0..=4096).suffix(" px"));
-                ui.label(tl!("B:"));
-                ui.add(egui::DragValue::new(&mut bottom).range(0..=4096).suffix(" px"));
-            });
-            *x = -(left as i32);
-            *y = -(top as i32);
-            *width = dw.saturating_add(left).saturating_add(right).max(1);
-            *height = dh.saturating_add(top).saturating_add(bottom).max(1);
-        }
-        ui.add_space(6.0);
-    }
+    render_expand_fields(ui, &mut dialog.kind, doc_size);
 
     let hint = match dialog.kind {
         PromptKind::Fill => tl!("Describe what to generate (or leave empty to seamlessly fill/remove)…"),
         PromptKind::Expand { .. } => tl!("Describe how to extend the scene (or leave empty to expand naturally)…"),
     };
     ui.label(tl!("Prompt (optional):"));
-    ui.add(egui::TextEdit::multiline(&mut dialog.prompt).desired_rows(3).desired_width(400.0).hint_text(hint));
+    ui.add(egui::TextEdit::multiline(&mut dialog.prompt).desired_rows(3).desired_width(420.0).hint_text(hint));
     ui.add_space(6.0);
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(tl!("Variations:"));
         for n in chatgpt::MIN_VARIATIONS..=chatgpt::MAX_VARIATIONS {
             ui.selectable_value(&mut dialog.variations, n, n.to_string());
         }
-        ui.add_space(12.0);
-        ui.label(tl!("Quality:"));
-        for &candidate in chatgpt::QUALITIES {
-            ui.selectable_value(&mut dialog.quality, candidate.to_string(), candidate);
+        ui.add_space(10.0);
+        match dialog.provider {
+            AiProvider::ChatGpt => {
+                ui.label(tl!("Quality:"));
+                for &candidate in chatgpt::QUALITIES {
+                    ui.selectable_value(&mut dialog.quality, candidate.to_string(), candidate);
+                }
+            }
+            AiProvider::Gemini => {
+                ui.label(tl!("Resolution:"));
+                for &candidate in gemini::IMAGE_SIZES {
+                    ui.selectable_value(&mut dialog.image_size, candidate.to_string(), candidate);
+                }
+            }
         }
     });
 
@@ -591,7 +825,7 @@ fn render_prompt_body(ui: &mut egui::Ui, dialog: &mut PromptDialog, doc_size: Op
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         if ui.button(tl!("Settings…")).clicked() {
-            action = PromptAction::OpenSettings;
+            action = PromptAction::OpenSettings(dialog.provider);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let can_run = logged_in && !busy;
@@ -607,19 +841,50 @@ fn render_prompt_body(ui: &mut egui::Ui, dialog: &mut PromptDialog, doc_size: Op
     action
 }
 
+fn render_expand_fields(ui: &mut egui::Ui, kind: &mut PromptKind, doc_size: Option<(u32, u32)>) {
+    let PromptKind::Expand { x, y, width, height, from_crop, .. } = kind else { return };
+    let (dw, dh) = doc_size.unwrap_or((0, 0));
+    ui.label(format!("Canvas: {dw} × {dh} px  →  {width} × {height} px"));
+    if !*from_crop {
+        ui.small(tl!("Tip: drag the Crop frame outside the canvas edges to pick exact expansion bounds."));
+        let mut left = (-*x).max(0) as u32;
+        let mut top = (-*y).max(0) as u32;
+        let mut right = (*width as i64 - (dw as i64 - *x as i64)).max(0) as u32;
+        let mut bottom = (*height as i64 - (dh as i64 - *y as i64)).max(0) as u32;
+        ui.horizontal(|ui| {
+            ui.label(tl!("L:"));
+            ui.add(egui::DragValue::new(&mut left).range(0..=4096).suffix(" px"));
+            ui.label(tl!("R:"));
+            ui.add(egui::DragValue::new(&mut right).range(0..=4096).suffix(" px"));
+            ui.label(tl!("T:"));
+            ui.add(egui::DragValue::new(&mut top).range(0..=4096).suffix(" px"));
+            ui.label(tl!("B:"));
+            ui.add(egui::DragValue::new(&mut bottom).range(0..=4096).suffix(" px"));
+        });
+        *x = -(left as i32);
+        *y = -(top as i32);
+        *width = dw.saturating_add(left).saturating_add(right).max(1);
+        *height = dh.saturating_add(top).saturating_add(bottom).max(1);
+    }
+    ui.add_space(6.0);
+}
+
 fn submit_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let Some(dialog) = app.chatgpt.prompt_dialog.clone() else { return };
     let prepared = match dialog.kind {
         PromptKind::Fill => {
             let params = json!({
+                "provider": dialog.provider.id(),
                 "prompt": dialog.prompt,
                 "variations": dialog.variations,
                 "quality": dialog.quality,
+                "imageSize": dialog.image_size,
             });
             generative_cmds::prepare_generative_fill(&app.session, &params)
         }
         PromptKind::Expand { x, y, width, height, delete_cropped, .. } => {
             let params = json!({
+                "provider": dialog.provider.id(),
                 "x": x,
                 "y": y,
                 "width": width,
@@ -628,6 +893,7 @@ fn submit_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 "prompt": dialog.prompt,
                 "variations": dialog.variations,
                 "quality": dialog.quality,
+                "imageSize": dialog.image_size,
             });
             generative_cmds::prepare_generative_expand(&app.session, &params)
         }
@@ -654,7 +920,7 @@ fn spawn_generative_job(app: &mut PhotocraftApp, ctx: &egui::Context, job: Prepa
             generative_cmds::GenerativeJobKind::Fill => "Generative Fill",
             generative_cmds::GenerativeJobKind::Expand { .. } => "Generative Expand",
         };
-        app.ui.status = format!("Running {label} with ChatGPT ({})…", job.request.model);
+        app.ui.status = format!("Running {label} with {} ({})…", job.provider().label(), job.model());
         app.ui.status_error = false;
         let worker_job = job.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -667,16 +933,17 @@ fn spawn_generative_job(app: &mut PhotocraftApp, ctx: &egui::Context, job: Prepa
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (job, ctx);
-        crate::notices::error(app, "ChatGPT Generative Fill / Expand requires the native desktop build of PhotoCraft.".into());
+        crate::notices::error(app, "AI Generative Fill / Expand requires the native desktop build of PhotoCraft.".into());
     }
 }
 
 fn show_busy_banner(app: &PhotocraftApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(pending) = app.chatgpt.pending_job.as_ref() {
+        let provider = pending.job.provider().label();
         let label = match pending.job.kind {
-            generative_cmds::GenerativeJobKind::Fill => tl!("Generating fill with ChatGPT…"),
-            generative_cmds::GenerativeJobKind::Expand { .. } => tl!("Expanding image with ChatGPT…"),
+            generative_cmds::GenerativeJobKind::Fill => format!("Generating fill with {provider}…"),
+            generative_cmds::GenerativeJobKind::Expand { .. } => format!("Expanding image with {provider}…"),
         };
         egui::Area::new(egui::Id::unique("photocraft-chatgpt-busy"))
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0))
@@ -705,13 +972,20 @@ mod tests {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         let ctx = app.ctx().clone();
 
-        // Filter › Plug-ins contains ChatGPT AI Settings… and opens its login dialog.
+        // Filter › Plug-ins contains ChatGPT AI Settings… and Gemini AI Settings…
         let rows = crate::menus::menu_rows(&app);
         assert!(rows.iter().any(|r| r.command.id == "plugin.chatgpt.settings" && r.path == ["Filter", "Plug-ins"]));
+        assert!(rows.iter().any(|r| r.command.id == "plugin.gemini.settings" && r.path == ["Filter", "Plug-ins"]));
+
         let reply = crate::menus::invoke(&mut app, &ctx, "plugin.chatgpt.settings", json!({})).unwrap();
         assert_eq!(reply["dialog"], "chatgpt.settings");
         assert!(app.dialog_open());
         app.chatgpt.settings_open = false;
+
+        let reply = crate::menus::invoke(&mut app, &ctx, "plugin.gemini.settings", json!({})).unwrap();
+        assert_eq!(reply["dialog"], "gemini.settings");
+        assert!(app.dialog_open());
+        app.chatgpt.gemini_settings_open = false;
 
         // With a document + selection, Edit › AI Fill… opens the Generative Fill prompt dialog.
         app.run("file.new", json!({"width": 64, "height": 48})).unwrap();
@@ -731,4 +1005,3 @@ mod tests {
         assert!(app.dialog_open());
     }
 }
-
