@@ -39,6 +39,7 @@ pub mod keymap_defs;
 pub mod layer_place;
 pub mod layer_style;
 pub mod link_watch;
+pub mod local_ai;
 pub mod malloc_tuning;
 pub mod memory;
 pub mod memory_gate;
@@ -62,6 +63,7 @@ pub mod shortcut_sets;
 mod slots;
 pub mod snap;
 mod state;
+pub mod web_bridge;
 pub use variables_cmds::{
     DATA_SET_ENCODINGS, DATA_SET_FILE_MISSING, DATA_SET_LAYER_LOCKED, DATA_SET_PARSE_FAILED, DataSetsExportReport, ImportProblem, StoppedDataSet,
     data_set_preview, data_sets_problem, decode_data_sets, export_data_sets_report_with, export_data_sets_with, import_data_sets_text,

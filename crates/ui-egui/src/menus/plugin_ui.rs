@@ -47,36 +47,52 @@ pub fn rows(app: &PhotocraftApp, rows: &mut Vec<Row>) {
     for (k, it) in extra.into_iter().enumerate() {
         rows.insert(at + k, it);
     }
-    // Built-in ChatGPT (OpenAI) and Google Gemini AI plug-in settings sit right below "Install Plug-in…".
+    // Built-in AI plug-ins sit right below "Install Plug-in…".
     let mut after = (install_at + 1).min(rows.len());
-    let has_chatgpt = rows.iter().any(|r| r.command.id == photocraft_engine::generative_cmds::CHATGPT_SETTINGS);
-    let has_gemini = rows.iter().any(|r| r.command.id == photocraft_engine::generative_cmds::GEMINI_SETTINGS);
-    if !has_chatgpt || !has_gemini {
+    let builtin_ai = [
+        (photocraft_engine::generative_cmds::WEB_BRIDGE_SETTINGS, "Web Bridge (ChatGPT Go / Gemini Pro)…"),
+        (photocraft_engine::generative_cmds::LOCAL_AI_SETTINGS, "Local AI Settings (ComfyUI / A1111)…"),
+        (photocraft_engine::generative_cmds::CHATGPT_SETTINGS, "ChatGPT AI Settings…"),
+        (photocraft_engine::generative_cmds::GEMINI_SETTINGS, "Gemini AI Settings…"),
+    ];
+    let missing_any = builtin_ai.iter().any(|(id, _)| !rows.iter().any(|r| r.command.id == *id));
+    if missing_any {
         rows.insert(after, Row::separator(&path));
         after += 1;
-        if !has_chatgpt {
-            rows.insert(after, Row::new(&path, photocraft_engine::generative_cmds::CHATGPT_SETTINGS, "ChatGPT AI Settings…").enabled(true));
-            after += 1;
-        }
-        if !has_gemini {
-            rows.insert(after, Row::new(&path, photocraft_engine::generative_cmds::GEMINI_SETTINGS, "Gemini AI Settings…").enabled(true));
+        for (id, label) in builtin_ai {
+            if !rows.iter().any(|r| r.command.id == id) {
+                rows.insert(after, Row::new(&path, id, label).enabled(true));
+                after += 1;
+            }
         }
     }
 }
 
 /// Enabled state of a plug-in menu item (`None` for other ids).
 pub fn is_enabled(app: &PhotocraftApp, id: &str) -> Option<bool> {
-    if matches!(id, photocraft_engine::generative_cmds::CHATGPT_SETTINGS | photocraft_engine::generative_cmds::GEMINI_SETTINGS) {
+    if matches!(
+        id,
+        photocraft_engine::generative_cmds::WEB_BRIDGE_SETTINGS
+            | photocraft_engine::generative_cmds::LOCAL_AI_SETTINGS
+            | photocraft_engine::generative_cmds::CHATGPT_SETTINGS
+            | photocraft_engine::generative_cmds::GEMINI_SETTINGS
+    ) {
         return Some(true);
     }
     let pid = id.strip_prefix(PREFIX)?;
     Some(photocraft_plugins::registry::get(pid).is_some() && app.session.is_enabled("plugin.run"))
 }
 
-/// Runs a plug-in or built-in ChatGPT / Gemini AI menu item: straight away when params were given
+/// Runs a plug-in or built-in AI menu item: straight away when params were given
 /// (or a filter plug-in takes no parameters), else opens its dialog.
 pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let given = params.as_object().is_some_and(|o| !o.is_empty());
+    if id == photocraft_engine::generative_cmds::WEB_BRIDGE_SETTINGS && !given {
+        return Some(Ok(crate::ai_free_ui::open_web_bridge_settings(app)));
+    }
+    if id == photocraft_engine::generative_cmds::LOCAL_AI_SETTINGS && !given {
+        return Some(Ok(crate::ai_free_ui::open_local_ai_settings(app)));
+    }
     if id == photocraft_engine::generative_cmds::CHATGPT_SETTINGS && !given {
         return Some(Ok(crate::chatgpt_ui::open_settings(app)));
     }

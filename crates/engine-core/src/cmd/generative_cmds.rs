@@ -1,8 +1,10 @@
-//! Generative layer commands and built-in ChatGPT (OpenAI) + Google Gemini generative tools:
+//! Generative layer commands and built-in AI plug-ins (Web Bridge, Local AI, ChatGPT, Gemini):
 //!
-//! - `edit.generativeFill`: Generative Fill on the active selection via OpenAI or Google Gemini.
-//! - `edit.generativeExpand`: Generative Expand (outpaint expanded canvas borders) via OpenAI or Google Gemini.
+//! - `edit.generativeFill`: Generative Fill on the active selection.
+//! - `edit.generativeExpand`: Generative Expand (outpaint expanded canvas borders).
 //! - `layer.generative.selectVariation`: Switch the shown variation of a generative layer.
+//! - `plugin.webbridge.settings`: Configure the zero-API-cost ChatGPT Go / Gemini Pro Web Bridge.
+//! - `plugin.localai.settings`: Configure the free Local AI server (Automatic1111 / ComfyUI).
 //! - `plugin.chatgpt.settings`: Inspect, save, test, or sign out of the ChatGPT / OpenAI plug-in.
 //! - `plugin.gemini.settings`: Inspect, save, test, or sign out of the Google Gemini plug-in.
 //!
@@ -22,6 +24,8 @@ use serde_json::{Value, json};
 use crate::chatgpt::{self, ChatGptConfig, EditRequest};
 use crate::commands::CommandSpec;
 use crate::gemini::{self, GeminiConfig, GeminiEditRequest};
+use crate::local_ai::{self, LocalAiBackend, LocalAiConfig, LocalAiEditRequest};
+use crate::web_bridge::{self, WebBridgeTarget};
 use crate::{EngineError, Result, Session};
 
 /// Generative Fill (menu id already in `menu_catalog.rs`).
@@ -39,6 +43,12 @@ pub const CHATGPT_SETTINGS: &str = "plugin.chatgpt.settings";
 /// Reads or updates the built-in Google Gemini plug-in credentials and model preferences.
 pub const GEMINI_SETTINGS: &str = "plugin.gemini.settings";
 
+/// Reads or updates the built-in Local AI (Automatic1111 / ComfyUI) plug-in settings.
+pub const LOCAL_AI_SETTINGS: &str = "plugin.localai.settings";
+
+/// Reads or updates the built-in Web Bridge (ChatGPT Go / Gemini Pro browser) plug-in settings.
+pub const WEB_BRIDGE_SETTINGS: &str = "plugin.webbridge.settings";
+
 /// The refusal of a pixel edit (a brush stroke, a fill) on a generative layer: as on a smart
 /// object, its pixels are only painted once it is rasterized.
 pub const PAINT_REFUSAL: &str =
@@ -50,14 +60,18 @@ const MAX_API_SIDE: u32 = 1536;
 /// Built-in generative AI provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiProvider {
+    WebBridge,
+    LocalAi,
     ChatGpt,
     Gemini,
 }
 
 impl AiProvider {
-    /// Parses a provider id (`"chatgpt"`, `"openai"`, `"gemini"`, `"google"`).
+    /// Parses a provider id (`"webbridge"`, `"localai"`, `"chatgpt"`, `"gemini"`).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "webbridge" | "web_bridge" | "web" => Some(Self::WebBridge),
+            "localai" | "local_ai" | "local" | "a1111" | "comfyui" => Some(Self::LocalAi),
             "chatgpt" | "openai" => Some(Self::ChatGpt),
             "gemini" | "google" => Some(Self::Gemini),
             _ => None,
@@ -67,6 +81,8 @@ impl AiProvider {
     /// Stable machine identifier used in command params and JSON responses.
     pub fn id(self) -> &'static str {
         match self {
+            Self::WebBridge => "webbridge",
+            Self::LocalAi => "localai",
             Self::ChatGpt => "chatgpt",
             Self::Gemini => "gemini",
         }
@@ -75,23 +91,34 @@ impl AiProvider {
     /// Human-readable display label.
     pub fn label(self) -> &'static str {
         match self {
+            Self::WebBridge => "Web Bridge",
+            Self::LocalAi => "Local AI",
             Self::ChatGpt => "ChatGPT",
             Self::Gemini => "Gemini",
         }
     }
 
-    /// Whether this provider currently has a configured API key.
+    /// Whether this provider is ready to run without extra sign-in.
     pub fn is_logged_in(self) -> bool {
         match self {
+            Self::WebBridge => true,
+            Self::LocalAi => local_ai::is_configured(),
             Self::ChatGpt => chatgpt::is_logged_in(),
             Self::Gemini => gemini::is_logged_in(),
         }
     }
 
-    /// Picks the best default provider when the caller did not specify one: uses whichever provider
-    /// is signed in, preferring ChatGPT if both or neither are signed in.
+    /// Picks the best default provider when the caller did not specify one: uses a signed-in API
+    /// provider if configured, otherwise defaults to the free Web Bridge so users can start right
+    /// away with their existing ChatGPT Go or Gemini Pro browser subscription.
     pub fn default_active() -> Self {
-        if !chatgpt::is_logged_in() && gemini::is_logged_in() { Self::Gemini } else { Self::ChatGpt }
+        if chatgpt::is_logged_in() {
+            Self::ChatGpt
+        } else if gemini::is_logged_in() {
+            Self::Gemini
+        } else {
+            Self::WebBridge
+        }
     }
 }
 
@@ -105,8 +132,28 @@ pub enum GenerativeJobKind {
 /// Provider-specific payload carried by a [`PreparedGenerativeJob`].
 #[derive(Clone, Debug)]
 pub enum PreparedBackend {
-    ChatGpt { config: ChatGptConfig, request: EditRequest },
-    Gemini { config: GeminiConfig, request: GeminiEditRequest },
+    ChatGpt {
+        config: ChatGptConfig,
+        request: EditRequest,
+    },
+    Gemini {
+        config: GeminiConfig,
+        request: GeminiEditRequest,
+    },
+    LocalAi {
+        config: LocalAiConfig,
+        request: LocalAiEditRequest,
+    },
+    WebBridge {
+        target: WebBridgeTarget,
+        guide_width: u32,
+        guide_height: u32,
+        guide_rgba: Vec<u8>,
+        guide_png: Vec<u8>,
+        original_png: Vec<u8>,
+        mask_bw_png: Vec<u8>,
+        web_prompt: String,
+    },
 }
 
 /// Self-contained generative job prepared from the active document.
@@ -132,14 +179,20 @@ impl PreparedGenerativeJob {
         match &self.backend {
             PreparedBackend::ChatGpt { .. } => AiProvider::ChatGpt,
             PreparedBackend::Gemini { .. } => AiProvider::Gemini,
+            PreparedBackend::LocalAi { .. } => AiProvider::LocalAi,
+            PreparedBackend::WebBridge { .. } => AiProvider::WebBridge,
         }
     }
 
-    /// The model id this prepared job will call.
+    /// The model or destination id this prepared job targets.
     pub fn model(&self) -> &str {
         match &self.backend {
             PreparedBackend::ChatGpt { request, .. } => &request.model,
             PreparedBackend::Gemini { request, .. } => &request.model,
+            PreparedBackend::LocalAi { config, request } => {
+                if request.model.is_empty() { config.backend.label() } else { &request.model }
+            }
+            PreparedBackend::WebBridge { target, .. } => target.label(),
         }
     }
 }
@@ -228,7 +281,10 @@ fn resolve_provider(cmd: &str, p: &Value) -> Result<AiProvider> {
     let Some(raw) = p.get("provider").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(AiProvider::default_active());
     };
-    AiProvider::parse(raw).ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: format!("unknown AI provider `{raw}` (expected `chatgpt` or `gemini`)") })
+    AiProvider::parse(raw).ok_or_else(|| EngineError::BadParams {
+        cmd: cmd.into(),
+        msg: format!("unknown AI provider `{raw}` (expected `webbridge`, `localai`, `chatgpt`, or `gemini`)"),
+    })
 }
 
 fn resolve_chatgpt_overrides(base: &ChatGptConfig, p: &Value) -> (String, String, u8) {
@@ -268,12 +324,27 @@ fn resolve_gemini_overrides(base: &GeminiConfig, p: &Value) -> (String, String, 
     (model, image_size, variations)
 }
 
+fn resolve_local_overrides(base: &LocalAiConfig, p: &Value) -> (String, String, u32, f32, f32, u8) {
+    let model = p.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| base.model.clone(), str::to_string);
+    let negative_prompt = p.get("negativePrompt").and_then(Value::as_str).map_or_else(|| base.negative_prompt.clone(), str::to_string);
+    let steps = p.get("steps").and_then(Value::as_u64).map_or(base.steps, |v| (v as u32).clamp(1, 150));
+    let cfg_scale = p.get("cfgScale").and_then(Value::as_f64).map_or(base.cfg_scale, |v| (v as f32).clamp(1.0, 30.0));
+    let denoising = p.get("denoisingStrength").and_then(Value::as_f64).map_or(base.denoising_strength, |v| (v as f32).clamp(0.05, 1.0));
+    let variations = p
+        .get("variations")
+        .and_then(Value::as_u64)
+        .map(|n| (n as u8).clamp(chatgpt::MIN_VARIATIONS, chatgpt::MAX_VARIATIONS))
+        .unwrap_or(base.variations);
+    (model, negative_prompt, steps, cfg_scale, denoising, variations)
+}
+
 struct ApiInputs<'a> {
     width: u32,
     height: u32,
     image_rgba: &'a [u8],
     mask_rgba: &'a [u8],
     prompt: String,
+    user_prompt: String,
     is_expand: bool,
 }
 
@@ -314,6 +385,46 @@ fn build_backend(provider: AiProvider, p: &Value, input: ApiInputs<'_>) -> Resul
                     variations,
                     is_expand: input.is_expand,
                 },
+            })
+        }
+        AiProvider::LocalAi => {
+            let cfg = local_ai::config();
+            let mask_bw_png = gemini::encode_bw_mask_png(input.width, input.height, input.mask_rgba).map_err(EngineError::Other)?;
+            let (model, negative_prompt, steps, cfg_scale, denoising_strength, variations) = resolve_local_overrides(&cfg, p);
+            Ok(PreparedBackend::LocalAi {
+                config: cfg,
+                request: LocalAiEditRequest {
+                    image_png,
+                    mask_bw_png,
+                    width: input.width,
+                    height: input.height,
+                    prompt: input.prompt,
+                    negative_prompt,
+                    model,
+                    steps,
+                    cfg_scale,
+                    denoising_strength,
+                    variations,
+                    is_expand: input.is_expand,
+                },
+            })
+        }
+        AiProvider::WebBridge => {
+            let cfg = web_bridge::config();
+            let target = p.get("webTarget").and_then(Value::as_str).and_then(WebBridgeTarget::parse).unwrap_or(cfg.target);
+            let mask_bw_png = gemini::encode_bw_mask_png(input.width, input.height, input.mask_rgba).map_err(EngineError::Other)?;
+            let guide_rgba = web_bridge::build_guide_image(input.width, input.height, input.image_rgba, input.mask_rgba);
+            let guide_png = chatgpt::encode_rgba_png(input.width, input.height, &guide_rgba).map_err(EngineError::Other)?;
+            let web_prompt = web_bridge::build_web_prompt(&input.user_prompt, input.is_expand);
+            Ok(PreparedBackend::WebBridge {
+                target,
+                guide_width: input.width,
+                guide_height: input.height,
+                guide_rgba,
+                guide_png,
+                original_png: image_png,
+                mask_bw_png,
+                web_prompt,
             })
         }
     }
@@ -388,7 +499,7 @@ pub fn prepare_generative_fill(s: &Session, p: &Value) -> Result<PreparedGenerat
     let backend = build_backend(
         provider,
         p,
-        ApiInputs { width: api_w, height: api_h, image_rgba: &api_img, mask_rgba: &api_mask, prompt: api_prompt, is_expand: false },
+        ApiInputs { width: api_w, height: api_h, image_rgba: &api_img, mask_rgba: &api_mask, prompt: api_prompt, user_prompt: user_prompt.clone(), is_expand: false },
     )?;
 
     Ok(PreparedGenerativeJob {
@@ -513,7 +624,7 @@ pub fn prepare_generative_expand(s: &Session, p: &Value) -> Result<PreparedGener
     let backend = build_backend(
         provider,
         p,
-        ApiInputs { width: api_w, height: api_h, image_rgba: &api_img, mask_rgba: &api_mask, prompt: api_prompt, is_expand: true },
+        ApiInputs { width: api_w, height: api_h, image_rgba: &api_img, mask_rgba: &api_mask, prompt: api_prompt, user_prompt: user_prompt.clone(), is_expand: true },
     )?;
 
     let delete_cropped = p.get("deleteCroppedPixels").and_then(Value::as_bool).unwrap_or(false);
@@ -537,17 +648,24 @@ pub fn prepare_generative_expand(s: &Session, p: &Value) -> Result<PreparedGener
     })
 }
 
-/// Runs the prepared OpenAI or Gemini image edit call and builds ready-to-land PhotoCraft
-/// [`Surface`]s. Safe to execute on a background worker thread.
+/// Converts a single decoded generated image into an aligned, mask-feathered PhotoCraft [`Surface`]
+/// ready to land with [`apply_generative_result`]. Used by automated providers and Web Bridge.
+pub fn build_surface_from_decoded(job: &PreparedGenerativeJob, decoded: &chatgpt::DecodedImage) -> Surface {
+    chatgpt::build_variation_surface(decoded, job.target_rect, &job.mask_alpha, job.format)
+}
+
+/// Runs the prepared OpenAI, Gemini, or Local AI image edit call and builds ready-to-land
+/// PhotoCraft [`Surface`]s. Safe to execute on a background worker thread.
 pub fn run_prepared_job(job: &PreparedGenerativeJob) -> std::result::Result<Vec<Surface>, String> {
     let decoded = match &job.backend {
         PreparedBackend::ChatGpt { config, request } => chatgpt::edit_images(config, request)?,
         PreparedBackend::Gemini { config, request } => gemini::edit_images(config, request)?,
+        PreparedBackend::LocalAi { config, request } => local_ai::edit_images(config, request)?,
+        PreparedBackend::WebBridge { .. } => {
+            return Err("Web Bridge runs interactively via your browser — paste or import the generated image back into PhotoCraft.".into());
+        }
     };
-    let surfaces = decoded
-        .iter()
-        .map(|img| chatgpt::build_variation_surface(img, job.target_rect, &job.mask_alpha, job.format))
-        .collect();
+    let surfaces = decoded.iter().map(|img| build_surface_from_decoded(job, img)).collect();
     Ok(surfaces)
 }
 
@@ -690,6 +808,88 @@ fn run_gemini_settings(_s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+fn run_local_ai_settings(_s: &mut Session, p: &Value) -> Result<Value> {
+    let persist = p.get("persist").and_then(Value::as_bool).unwrap_or(true);
+    let mut cfg = local_ai::config();
+    let mut changed = false;
+
+    if let Some(raw) = p.get("backend").and_then(Value::as_str)
+        && let Some(backend) = LocalAiBackend::parse(raw)
+    {
+        cfg.backend = backend;
+        changed = true;
+    }
+    if let Some(url) = p.get("baseUrl").and_then(Value::as_str) {
+        cfg.base_url = url.to_string();
+        changed = true;
+    }
+    if let Some(model) = p.get("model").and_then(Value::as_str) {
+        cfg.model = model.to_string();
+        changed = true;
+    }
+    if let Some(neg) = p.get("negativePrompt").and_then(Value::as_str) {
+        cfg.negative_prompt = neg.to_string();
+        changed = true;
+    }
+    if let Some(steps) = p.get("steps").and_then(Value::as_u64) {
+        cfg.steps = (steps as u32).clamp(1, 150);
+        changed = true;
+    }
+    if let Some(scale) = p.get("cfgScale").and_then(Value::as_f64) {
+        cfg.cfg_scale = (scale as f32).clamp(1.0, 30.0);
+        changed = true;
+    }
+    if let Some(denoise) = p.get("denoisingStrength").and_then(Value::as_f64) {
+        cfg.denoising_strength = (denoise as f32).clamp(0.05, 1.0);
+        changed = true;
+    }
+    if let Some(n) = p.get("variations").and_then(Value::as_u64) {
+        cfg.variations = (n as u8).clamp(chatgpt::MIN_VARIATIONS, chatgpt::MAX_VARIATIONS);
+        changed = true;
+    }
+    if changed {
+        cfg = local_ai::set_config(cfg, persist).map_err(EngineError::Other)?;
+    }
+
+    let mut reply = cfg.public_json();
+    if p.get("test").and_then(Value::as_bool) == Some(true) {
+        let status = local_ai::test_connection(&cfg).map_err(EngineError::Other)?;
+        if let Some(obj) = reply.as_object_mut() {
+            obj.insert("connection".into(), serde_json::to_value(status).unwrap_or(Value::Null));
+        }
+    }
+    Ok(reply)
+}
+
+fn run_web_bridge_settings(_s: &mut Session, p: &Value) -> Result<Value> {
+    let persist = p.get("persist").and_then(Value::as_bool).unwrap_or(true);
+    let mut cfg = web_bridge::config();
+    let mut changed = false;
+
+    if let Some(raw) = p.get("target").and_then(Value::as_str)
+        && let Some(target) = WebBridgeTarget::parse(raw)
+    {
+        cfg.target = target;
+        changed = true;
+    }
+    if let Some(url) = p.get("customUrl").and_then(Value::as_str) {
+        cfg.custom_url = url.to_string();
+        changed = true;
+    }
+    if let Some(v) = p.get("autoOpenBrowser").and_then(Value::as_bool) {
+        cfg.auto_open_browser = v;
+        changed = true;
+    }
+    if let Some(v) = p.get("autoCopyImage").and_then(Value::as_bool) {
+        cfg.auto_copy_image = v;
+        changed = true;
+    }
+    if changed {
+        cfg = web_bridge::set_config(cfg, persist).map_err(EngineError::Other)?;
+    }
+    Ok(cfg.public_json())
+}
+
 fn select_variation(s: &mut Session, p: &Value) -> Result<Value> {
     let bad = |msg: String| EngineError::BadParams { cmd: SELECT_VARIATION.into(), msg };
     let layer = generative_target(s, p)?.ok_or_else(|| bad("select a generative layer first".into()))?;
@@ -713,7 +913,7 @@ fn select_variation(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"layer": layer.0, "index": index}))
 }
 
-/// The generative layer and built-in ChatGPT / Google Gemini AI commands.
+/// The generative layer and built-in Web Bridge / Local AI / ChatGPT / Google Gemini commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -721,7 +921,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "AI Fill…",
             menu: &["Edit"],
             shortcut: None,
-            params: r#"{"prompt":str?,"provider":"chatgpt"|"gemini"?,"variations":1..4?,"model":str?,"quality":str?,"imageSize":str?} fills the active selection with ChatGPT or Google Gemini and adds a generative layer."#,
+            params: r#"{"prompt":str?,"provider":"webbridge"|"localai"|"chatgpt"|"gemini"?,"variations":1..4?,"model":str?,"quality":str?,"imageSize":str?,"webTarget":"chatgpt"|"gemini"|"custom"?} fills the active selection and adds a generative layer."#,
             enabled: fill_enabled,
             run: run_generative_fill,
             journal: true,
@@ -731,7 +931,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Generative Expand…",
             menu: &["Edit"],
             shortcut: None,
-            params: r#"{"x":int?,"y":int?,"width":uint?,"height":uint?,"left":uint?,"top":uint?,"right":uint?,"bottom":uint?,"prompt":str?,"provider":"chatgpt"|"gemini"?,"variations":1..4?,"model":str?,"quality":str?,"imageSize":str?,"deleteCroppedPixels":bool?} expands the canvas and fills the new borders with ChatGPT or Google Gemini."#,
+            params: r#"{"x":int?,"y":int?,"width":uint?,"height":uint?,"left":uint?,"top":uint?,"right":uint?,"bottom":uint?,"prompt":str?,"provider":"webbridge"|"localai"|"chatgpt"|"gemini"?,"variations":1..4?,"model":str?,"quality":str?,"imageSize":str?,"webTarget":"chatgpt"|"gemini"|"custom"?,"deleteCroppedPixels":bool?} expands the canvas and fills the new borders."#,
             enabled: expand_enabled,
             run: run_generative_expand,
             journal: true,
@@ -745,6 +945,26 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: select_enabled,
             run: select_variation,
             journal: true,
+        },
+        CommandSpec {
+            id: WEB_BRIDGE_SETTINGS,
+            label: "Web Bridge (ChatGPT Go / Gemini Pro)…",
+            menu: &["Filter", "Plug-ins"],
+            shortcut: None,
+            params: r#"{"target":"chatgpt"|"gemini"|"custom"?,"customUrl":str?,"autoOpenBrowser":bool?,"autoCopyImage":bool?,"persist":bool?} configures the zero-API-cost Web Bridge plug-in."#,
+            enabled: always_enabled,
+            run: run_web_bridge_settings,
+            journal: false,
+        },
+        CommandSpec {
+            id: LOCAL_AI_SETTINGS,
+            label: "Local AI Settings (ComfyUI / A1111)…",
+            menu: &["Filter", "Plug-ins"],
+            shortcut: None,
+            params: r#"{"backend":"a1111"|"comfyui"?,"baseUrl":str?,"model":str?,"negativePrompt":str?,"steps":uint?,"cfgScale":num?,"denoisingStrength":num?,"variations":1..4?,"test":bool?,"persist":bool?} configures the free Local AI plug-in."#,
+            enabled: always_enabled,
+            run: run_local_ai_settings,
+            journal: false,
         },
         CommandSpec {
             id: CHATGPT_SETTINGS,
@@ -934,5 +1154,39 @@ mod tests {
         assert!(s.active().unwrap().doc.layer(expand_id).unwrap().surface().unwrap().rgba(2, 16)[0] > 0.9);
 
         let _ = gemini::set_config(prev, false);
+    }
+
+    #[test]
+    fn local_ai_and_web_bridge_workflows() {
+        let _guard = CFG_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = local_ai::config();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let a1111_body = json!({"images": [b64.encode(solid_png(16, 16, [20, 180, 220, 255]))]}).to_string();
+        let base_url = spawn_http_mock(vec![a1111_body], "");
+        let base_url = base_url.trim_end_matches('/').to_string();
+        local_ai::set_config(LocalAiConfig { backend: LocalAiBackend::A1111, base_url, variations: 1, ..LocalAiConfig::default() }, false).unwrap();
+
+        let mut s = crate::session();
+        s.execute("file.new", json!({"width": 32, "height": 32, "background": "#ffffff"})).unwrap();
+        s.execute("select.rect", json!({"x": 8, "y": 8, "width": 16, "height": 16})).unwrap();
+        let r = s.execute(GENERATIVE_FILL, json!({"provider": "localai", "prompt": "cyan crystal", "variations": 1})).unwrap();
+        assert_eq!(r["provider"], "localai");
+        let layer_id = LayerId(r["layer"].as_u64().unwrap());
+        assert!(s.active().unwrap().doc.layer(layer_id).unwrap().surface().unwrap().rgba(16, 16)[2] > 0.8);
+
+        // Web Bridge preparation + landing a pasted/imported image as a masked Generative Layer.
+        s.execute("select.rect", json!({"x": 4, "y": 4, "width": 12, "height": 12})).unwrap();
+        let job = prepare_generative_fill(&s, &json!({"provider": "webbridge", "webTarget": "gemini", "prompt": "orange star"})).unwrap();
+        assert_eq!(job.provider(), AiProvider::WebBridge);
+        let decoded = chatgpt::decode_api_image(&solid_png(32, 32, [255, 128, 0, 255])).unwrap();
+        let surf = build_surface_from_decoded(&job, &decoded);
+        let applied = apply_generative_result(&mut s, &job, vec![surf]).unwrap();
+        assert_eq!(applied["provider"], "webbridge");
+        let web_layer = LayerId(applied["layer"].as_u64().unwrap());
+        let shown = s.active().unwrap().doc.layer(web_layer).unwrap().surface().unwrap();
+        assert!(shown.rgba(10, 10)[0] > 0.9, "masked region filled");
+        assert!(shown.rgba(28, 28)[3] < 0.01, "unmasked pixels preserved");
+
+        let _ = local_ai::set_config(prev, false);
     }
 }

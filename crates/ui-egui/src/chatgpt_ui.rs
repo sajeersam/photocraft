@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use photocraft_engine::chatgpt::{self, ChatGptConfig, ConnectionStatus};
 use photocraft_engine::gemini::{self, GeminiConfig};
 use photocraft_engine::generative_cmds::{self, AiProvider, PreparedGenerativeJob};
+use photocraft_engine::local_ai;
+use photocraft_engine::web_bridge::{self, WebBridgeTarget};
 
 use crate::PhotocraftApp;
 
@@ -32,6 +34,7 @@ pub(crate) enum PromptKind {
 pub(crate) struct PromptDialog {
     pub kind: PromptKind,
     pub provider: AiProvider,
+    pub web_target: WebBridgeTarget,
     pub prompt: String,
     pub variations: u8,
     pub quality: String,
@@ -70,6 +73,8 @@ pub(crate) struct State {
     #[cfg(not(target_arch = "wasm32"))]
     gemini_test_rx: Option<std::sync::mpsc::Receiver<Result<ConnectionStatus, String>>>,
 
+    pub(crate) free_ai: crate::ai_free_ui::FreeAiState,
+
     pub(crate) prompt_dialog: Option<PromptDialog>,
     #[cfg(not(target_arch = "wasm32"))]
     pending_job: Option<PendingJob>,
@@ -103,6 +108,8 @@ impl Default for State {
             #[cfg(not(target_arch = "wasm32"))]
             gemini_test_rx: None,
 
+            free_ai: crate::ai_free_ui::FreeAiState::default(),
+
             prompt_dialog: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_job: None,
@@ -110,9 +117,12 @@ impl Default for State {
     }
 }
 
-/// Whether any ChatGPT / Gemini modal dialog is currently open.
+/// Whether any built-in AI modal dialog is currently open.
 pub(crate) fn dialog_open(app: &PhotocraftApp) -> bool {
-    app.chatgpt.settings_open || app.chatgpt.gemini_settings_open || app.chatgpt.prompt_dialog.is_some()
+    app.chatgpt.settings_open
+        || app.chatgpt.gemini_settings_open
+        || app.chatgpt.prompt_dialog.is_some()
+        || crate::ai_free_ui::dialog_open(&app.chatgpt.free_ai)
 }
 
 /// Opens the ChatGPT AI Settings / Login dialog populated with the current configuration.
@@ -148,13 +158,18 @@ fn new_prompt_dialog(kind: PromptKind) -> PromptDialog {
     let provider = AiProvider::default_active();
     let cfg = chatgpt::config();
     let gcfg = gemini::config();
+    let lcfg = local_ai::config();
+    let wcfg = web_bridge::config();
     let variations = match provider {
         AiProvider::ChatGpt => cfg.variations,
         AiProvider::Gemini => gcfg.variations,
+        AiProvider::LocalAi => lcfg.variations,
+        AiProvider::WebBridge => 1,
     };
     PromptDialog {
         kind,
         provider,
+        web_target: wcfg.target,
         prompt: String::new(),
         variations,
         quality: cfg.quality,
@@ -208,6 +223,7 @@ pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     {
         poll_test_rx(&mut app.chatgpt.test_rx, &mut app.chatgpt.settings_status, ctx);
         poll_test_rx(&mut app.chatgpt.gemini_test_rx, &mut app.chatgpt.gemini_status, ctx);
+        crate::ai_free_ui::tick(app, ctx);
         poll_pending_job(app, ctx);
     }
     #[cfg(target_arch = "wasm32")]
@@ -291,10 +307,11 @@ fn poll_pending_job(app: &mut PhotocraftApp, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// Draws open ChatGPT / Gemini dialogs and the non-blocking generation progress pill.
+/// Draws open AI plug-in dialogs and the non-blocking generation progress pill.
 pub(crate) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
     show_settings_dialog(app, ctx);
     show_gemini_settings_dialog(app, ctx);
+    crate::ai_free_ui::show(app, ctx);
     show_prompt_dialog(app, ctx);
     show_busy_banner(app, ctx);
 }
@@ -728,7 +745,7 @@ fn show_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .default_width(450.0)
+        .default_width(480.0)
         .open(&mut keep_open)
         .show(ctx, |ui| {
             if let Some(dialog) = app.chatgpt.prompt_dialog.as_mut() {
@@ -746,6 +763,12 @@ fn show_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
         PromptAction::Cancel => {
             app.chatgpt.prompt_dialog = None;
         }
+        PromptAction::OpenSettings(AiProvider::WebBridge) => {
+            crate::ai_free_ui::open_web_bridge_settings(app);
+        }
+        PromptAction::OpenSettings(AiProvider::LocalAi) => {
+            crate::ai_free_ui::open_local_ai_settings(app);
+        }
         PromptAction::OpenSettings(AiProvider::ChatGpt) => {
             open_settings(app);
         }
@@ -761,26 +784,18 @@ fn show_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
 fn render_prompt_body(ui: &mut egui::Ui, dialog: &mut PromptDialog, doc_size: Option<(u32, u32)>, busy: bool) -> PromptAction {
     let mut action = PromptAction::None;
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(tl!("AI Provider:"));
-        ui.selectable_value(&mut dialog.provider, AiProvider::ChatGpt, tl!("ChatGPT (OpenAI)"));
-        ui.selectable_value(&mut dialog.provider, AiProvider::Gemini, tl!("Gemini (Google)"));
+        ui.selectable_value(&mut dialog.provider, AiProvider::WebBridge, tl!("Web Bridge (Free)"));
+        ui.selectable_value(&mut dialog.provider, AiProvider::LocalAi, tl!("Local AI (Free)"));
+        ui.selectable_value(&mut dialog.provider, AiProvider::ChatGpt, tl!("ChatGPT (API)"));
+        ui.selectable_value(&mut dialog.provider, AiProvider::Gemini, tl!("Gemini (API)"));
     });
     ui.add_space(6.0);
 
     let logged_in = dialog.provider.is_logged_in();
-    if !logged_in {
-        let (warn, btn) = match dialog.provider {
-            AiProvider::ChatGpt => (tl!("Sign in with your OpenAI API key to use ChatGPT."), tl!("Open ChatGPT AI Settings…")),
-            AiProvider::Gemini => (tl!("Sign in with your Google Gemini API key to use Gemini."), tl!("Open Gemini AI Settings…")),
-        };
-        ui.colored_label(egui::Color32::from_rgb(230, 162, 60), warn);
-        ui.add_space(4.0);
-        if ui.button(btn).clicked() {
-            return PromptAction::OpenSettings(dialog.provider);
-        }
-        ui.add_space(8.0);
-        ui.separator();
+    if let Some(open_settings) = render_provider_banner(ui, dialog, logged_in) {
+        return open_settings;
     }
 
     render_expand_fields(ui, &mut dialog.kind, doc_size);
@@ -790,9 +805,88 @@ fn render_prompt_body(ui: &mut egui::Ui, dialog: &mut PromptDialog, doc_size: Op
         PromptKind::Expand { .. } => tl!("Describe how to extend the scene (or leave empty to expand naturally)…"),
     };
     ui.label(tl!("Prompt (optional):"));
-    ui.add(egui::TextEdit::multiline(&mut dialog.prompt).desired_rows(3).desired_width(420.0).hint_text(hint));
+    ui.add(egui::TextEdit::multiline(&mut dialog.prompt).desired_rows(3).desired_width(450.0).hint_text(hint));
     ui.add_space(6.0);
 
+    render_provider_options(ui, dialog);
+
+    if let Some(err) = &dialog.error {
+        ui.add_space(6.0);
+        ui.colored_label(egui::Color32::from_rgb(229, 83, 75), err);
+    }
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.button(tl!("Settings…")).clicked() {
+            action = PromptAction::OpenSettings(dialog.provider);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_run = logged_in && !busy;
+            let submit_label = if dialog.provider == AiProvider::WebBridge { tl!("Open Web Bridge") } else { tl!("Generate") };
+            let submit_shortcut = can_run && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+            if ui.add_enabled(can_run, egui::Button::new(submit_label)).clicked() || submit_shortcut {
+                action = PromptAction::Submit;
+            }
+            if ui.button(tl!("Cancel")).clicked() {
+                action = PromptAction::Cancel;
+            }
+        });
+    });
+    action
+}
+
+fn render_provider_banner(ui: &mut egui::Ui, dialog: &mut PromptDialog, logged_in: bool) -> Option<PromptAction> {
+    if !logged_in {
+        let (warn, btn) = match dialog.provider {
+            AiProvider::ChatGpt => (tl!("Sign in with your OpenAI API key to use ChatGPT API."), tl!("Open ChatGPT AI Settings…")),
+            AiProvider::Gemini => (tl!("Sign in with your Google Gemini API key to use Gemini API."), tl!("Open Gemini AI Settings…")),
+            AiProvider::LocalAi => (tl!("Configure your Local AI server URL (ComfyUI / Automatic1111)."), tl!("Open Local AI Settings…")),
+            AiProvider::WebBridge => return None,
+        };
+        ui.colored_label(egui::Color32::from_rgb(230, 162, 60), warn);
+        ui.add_space(4.0);
+        if ui.button(btn).clicked() {
+            return Some(PromptAction::OpenSettings(dialog.provider));
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        return None;
+    }
+
+    match dialog.provider {
+        AiProvider::WebBridge => {
+            ui.colored_label(
+                egui::Color32::from_rgb(76, 175, 80),
+                tl!("Free — uses your existing ChatGPT Go or Gemini Pro browser account (no API key needed)."),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tl!("Browser AI:"));
+                ui.selectable_value(&mut dialog.web_target, WebBridgeTarget::ChatGpt, tl!("ChatGPT Go / Web"));
+                ui.selectable_value(&mut dialog.web_target, WebBridgeTarget::Gemini, tl!("Gemini Pro / Web"));
+                ui.selectable_value(&mut dialog.web_target, WebBridgeTarget::Custom, tl!("Custom"));
+            });
+            ui.add_space(6.0);
+        }
+        AiProvider::LocalAi => {
+            let lcfg = local_ai::config();
+            ui.colored_label(
+                egui::Color32::from_rgb(76, 175, 80),
+                format!("Local AI: {} ({})", lcfg.backend.label(), lcfg.base_url),
+            );
+            ui.add_space(4.0);
+        }
+        AiProvider::ChatGpt | AiProvider::Gemini => {}
+    }
+    None
+}
+
+fn render_provider_options(ui: &mut egui::Ui, dialog: &mut PromptDialog) {
+    if dialog.provider == AiProvider::WebBridge {
+        ui.small(tl!("Next: PhotoCraft copies the magenta-guided image, opens your browser, and lets you paste 1–4 results back."));
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(tl!("Variations:"));
         for n in chatgpt::MIN_VARIATIONS..=chatgpt::MAX_VARIATIONS {
@@ -812,33 +906,9 @@ fn render_prompt_body(ui: &mut egui::Ui, dialog: &mut PromptDialog, doc_size: Op
                     ui.selectable_value(&mut dialog.image_size, candidate.to_string(), candidate);
                 }
             }
+            AiProvider::LocalAi | AiProvider::WebBridge => {}
         }
     });
-
-    if let Some(err) = &dialog.error {
-        ui.add_space(6.0);
-        ui.colored_label(egui::Color32::from_rgb(229, 83, 75), err);
-    }
-
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if ui.button(tl!("Settings…")).clicked() {
-            action = PromptAction::OpenSettings(dialog.provider);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let can_run = logged_in && !busy;
-            let submit_shortcut = can_run && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
-            if ui.add_enabled(can_run, egui::Button::new(tl!("Generate"))).clicked() || submit_shortcut {
-                action = PromptAction::Submit;
-            }
-            if ui.button(tl!("Cancel")).clicked() {
-                action = PromptAction::Cancel;
-            }
-        });
-    });
-    action
 }
 
 fn render_expand_fields(ui: &mut egui::Ui, kind: &mut PromptKind, doc_size: Option<(u32, u32)>) {
@@ -875,6 +945,7 @@ fn submit_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
         PromptKind::Fill => {
             let params = json!({
                 "provider": dialog.provider.id(),
+                "webTarget": dialog.web_target.id(),
                 "prompt": dialog.prompt,
                 "variations": dialog.variations,
                 "quality": dialog.quality,
@@ -885,6 +956,7 @@ fn submit_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
         PromptKind::Expand { x, y, width, height, delete_cropped, .. } => {
             let params = json!({
                 "provider": dialog.provider.id(),
+                "webTarget": dialog.web_target.id(),
                 "x": x,
                 "y": y,
                 "width": width,
@@ -910,7 +982,11 @@ fn submit_prompt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
     };
 
     app.chatgpt.prompt_dialog = None;
-    spawn_generative_job(app, ctx, job);
+    if job.provider() == AiProvider::WebBridge {
+        crate::ai_free_ui::start_web_bridge_session(app, ctx, job);
+    } else {
+        spawn_generative_job(app, ctx, job);
+    }
 }
 
 fn spawn_generative_job(app: &mut PhotocraftApp, ctx: &egui::Context, job: PreparedGenerativeJob) {
@@ -972,10 +1048,22 @@ mod tests {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         let ctx = app.ctx().clone();
 
-        // Filter › Plug-ins contains ChatGPT AI Settings… and Gemini AI Settings…
+        // Filter › Plug-ins contains all four built-in AI settings items.
         let rows = crate::menus::menu_rows(&app);
+        assert!(rows.iter().any(|r| r.command.id == "plugin.webbridge.settings" && r.path == ["Filter", "Plug-ins"]));
+        assert!(rows.iter().any(|r| r.command.id == "plugin.localai.settings" && r.path == ["Filter", "Plug-ins"]));
         assert!(rows.iter().any(|r| r.command.id == "plugin.chatgpt.settings" && r.path == ["Filter", "Plug-ins"]));
         assert!(rows.iter().any(|r| r.command.id == "plugin.gemini.settings" && r.path == ["Filter", "Plug-ins"]));
+
+        let reply = crate::menus::invoke(&mut app, &ctx, "plugin.webbridge.settings", json!({})).unwrap();
+        assert_eq!(reply["dialog"], "webbridge.settings");
+        assert!(app.dialog_open());
+        app.chatgpt.free_ai.web_settings_open = false;
+
+        let reply = crate::menus::invoke(&mut app, &ctx, "plugin.localai.settings", json!({})).unwrap();
+        assert_eq!(reply["dialog"], "localai.settings");
+        assert!(app.dialog_open());
+        app.chatgpt.free_ai.local_settings_open = false;
 
         let reply = crate::menus::invoke(&mut app, &ctx, "plugin.chatgpt.settings", json!({})).unwrap();
         assert_eq!(reply["dialog"], "chatgpt.settings");

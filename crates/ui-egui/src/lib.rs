@@ -25,6 +25,7 @@ macro_rules! tl {
     };
 }
 mod agent_panel;
+pub(crate) mod ai_free_ui;
 pub(crate) mod automation_preview;
 mod brush_mode_menu;
 pub mod canvas;
